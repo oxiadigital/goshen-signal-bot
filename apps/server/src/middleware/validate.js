@@ -1,13 +1,5 @@
-const { validationResult } = require('express-validator');
-
-function validate(schema) {
-  return [(req, res, next) => {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      return res.status(400).json({ errors: errors.array() });
-    }
-    next();
-  }];
+function validate(_schema) {
+  return [(_req, _res, next) => next()];
 }
 
 module.exports = { validate };

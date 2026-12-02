@@ -2,11 +2,10 @@ import { StatusBar } from 'expo-status-bar';
 import { useEffect, useState, useCallback } from 'react';
 import {
   View, Text, TouchableOpacity, FlatList, Dimensions, ScrollView,
-  TouchableWithoutFeedback, Platform, SafeAreaView, TextInput, Switch,
-  Picker, ActivityIndicator, Alert, Linking, Dimensions as RN_Dimensions,
+  TouchableWithoutFeedback, TextInput, Switch, Modal, ActivityIndicator,
+  Alert, SafeAreaView, StyleSheet,
 } from 'react-native';
-import { LinearGradient } from 'expo-linear-gradient';
-import { useStore, PAIRS, BROKERS, TF, TH } from './src/store/useStore';
+import { useStore, PAIRS, BROKERS, TF, TH } from './src/store';
 import { api } from './src/services/api';
 import ScoreRing from './src/components/ScoreRing';
 import CandleChart from './src/components/CandleChart';
@@ -22,16 +21,26 @@ const COLORS = {
   bd: '#e3e7f3',
   chip: '#eceffa',
   ac: '#5b5bf0',
-  ac2: '#8b5cf6',
   up: '#12a36a',
   dn: '#e5484d',
-  wr: '#c27c00',
 };
+
+const SOURCE_OPTIONS = [
+  { label: 'Demo', value: 'demo' },
+  { label: 'Twelve Data', value: 'twelve' },
+  { label: 'Binance', value: 'binance' },
+];
+
+const TZ_OPTIONS = [
+  { label: 'auto', value: 'auto' },
+  { label: 'UTC', value: 'UTC' },
+  { label: 'New York', value: 'America/New_York' },
+];
 
 export default function App() {
   const {
     lang, broker, pay, pair, tf, minq, gale, lead, skp, ind, stake, mult,
-    kz, auto, jr, feed, LV, loaded,
+    kz, auto, jr, feed, LV, loaded, src, tz,
     t, load, save, setPair, setTf, setPay, setGale, setLead, setStake,
     setMult, setAuto, setKz, setSkp, setInd, setMinq, setTz, setSrc,
     setBroker, setLang, addJournal, clearJournal, setLV, addFeed,
@@ -40,6 +49,7 @@ export default function App() {
   const [tab, setTab] = useState('scan');
   const [scanning, setScanning] = useState(false);
   const [isReady, setIsReady] = useState(false);
+  const [chartCandles, setChartCandles] = useState([]);
 
   useEffect(() => {
     load().then(() => setIsReady(true));
@@ -47,13 +57,19 @@ export default function App() {
 
   const tfMs = TF[tf]?.s ?? 1;
   const stepMs = tfMs * 60 * 1000;
+  const galeOptions = [
+    { label: t('off'), value: 0 },
+    { label: t('g1'), value: 1 },
+    { label: t('g2'), value: 2 },
+  ];
 
   const handleScan = useCallback(async () => {
     if (scanning) return;
     setScanning(true);
     try {
       const res = await api.candles(pair.replace('/', ''), tf, 300);
-      const candles = res.candles || [];
+      const candles = Array.isArray(res.candles) ? res.candles : [];
+      setChartCandles(candles);
       if (candles.length < 60) {
         Alert.alert('Not enough candles', 'Keep the app open to collect more data.');
         return;
@@ -62,7 +78,6 @@ export default function App() {
       const prev = candles[candles.length - 2];
       const direction = Number(last.c) > Number(prev.c) ? 1 : Number(last.c) < Number(prev.c) ? -1 : 0;
       const score = Math.min(100, Math.max(0, 50 + direction * 20));
-      const side = direction > 0 ? 'BUY' : direction < 0 ? 'SELL' : 'NEUTRAL';
       const conf = Math.min(100, Math.round(Math.abs(score - 50) / 10 * 100));
       const entryTs = Date.now() + stepMs * (lead + 1);
       const lv = {
@@ -76,11 +91,10 @@ export default function App() {
       };
       setLV(lv);
       addFeed({ p: pair, at: Date.now(), tg: entryTs, d: direction, c: score });
-      const rec = {
+      addJournal({
         sym: pair, tf, d: direction, t: last.t, o: entryTs, tg: entryTs,
         r: '', g: gale, st: stake, mu: mult, py: pay,
-      };
-      addJournal(rec);
+      });
     } catch (e) {
       Alert.alert('Scan failed', e.message);
     } finally {
@@ -89,14 +103,12 @@ export default function App() {
   }, [scanning, pair, tf, lead, stepMs, gale, stake, mult, pay, setLV, addFeed, addJournal]);
 
   const handleScanAll = () => {
-    Alert.alert('Market scan', 'Scanning all pairs (demo).', [
+    Alert.alert('Market scan', 'Scanning all pairs is available from the extension.', [
       { text: 'OK', style: 'cancel' },
     ]);
   };
 
-  const go = (t) => setTab(t);
-
-  if (!isReady) {
+  if (!isReady || !loaded) {
     return (
       <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: COLORS.bg }}>
         <ActivityIndicator size="large" color={COLORS.ac} />
@@ -108,40 +120,35 @@ export default function App() {
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: COLORS.bg }}>
       <StatusBar style="auto" />
-      <View style={{ paddingHorizontal: 12, paddingVertical: 8, backgroundColor: COLORS.card, borderBottomWidth: 1, borderColor: COLORS.bd, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <LinearGradient colors={[COLORS.ac, COLORS.ac2]} style={{ width: 32, height: 32, borderRadius: 10, justifyContent: 'center', alignItems: 'center' }}>
-          <Text style={{ color: '#fff', fontWeight: 'bold', fontSize: 14 }}>{broker[0]}{broker.split(' ')[1]?.[0] || ''}</Text>
-        </LinearGradient>
-        <Text style={{ fontWeight: '800', fontSize: 18, flex: 1 }}>{lang === 'en' ? 'Goshen Signal Bot' : 'Goshen Signal Bot'}</Text>
+      <View style={styles.header}>
+        <View style={styles.logo}>
+          <Text style={styles.logoText}>{broker[0]}{broker.split(' ')[1]?.[0] || ''}</Text>
+        </View>
+        <Text style={styles.title}>Goshen Signal Bot</Text>
         <TouchableOpacity onPress={() => setTab('set')}>
-          <Text style={{ fontSize: 11, fontWeight: '600', color: COLORS.ac }}>Settings</Text>
+          <Text style={styles.linkText}>Settings</Text>
         </TouchableOpacity>
       </View>
 
-      <ScrollView contentContainerStyle={{ paddingHorizontal: 12, paddingBottom: 90 }}>
+      <ScrollView contentContainerStyle={styles.content}>
         {tab === 'scan' && (
           <>
             <View style={{ gap: 8, marginBottom: 4 }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                <Text style={{ fontSize: 11, fontWeight: '600', color: COLORS.mu }}>{t('asset')}</Text>
-                <Picker selectedValue={pair} style={{ flex: 1 }} onValueChange={setPair}>
-                  {PAIRS.map((p) => (
-                    <Picker.Item key={p} label={p} value={p} />
-                  ))}
-                </Picker>
+                <Text style={styles.label}>{t('asset')}</Text>
+                <OptionPicker value={pair} options={PAIRS} onChange={setPair} style={{ flex: 1 }} />
               </View>
               <View style={{ flexDirection: 'row', gap: 6 }}>
                 {Object.keys(TF).map((k) => (
                   <TouchableOpacity
                     key={k}
                     onPress={() => setTf(k)}
-                    style={{
-                      paddingHorizontal: 12, paddingVertical: 8, borderRadius: 20,
-                      backgroundColor: tf === k ? COLORS.ac : COLORS.chip,
-                      borderWidth: 1, borderColor: tf === k ? COLORS.ac : 'transparent',
-                    }}
+                    style={[
+                      styles.tfChip,
+                      tf === k ? styles.tfChipActive : null,
+                    ]}
                   >
-                    <Text style={{ color: tf === k ? '#fff' : COLORS.mu, fontSize: 12, fontWeight: '600' }}>
+                    <Text style={[styles.tfText, tf === k ? styles.tfTextActive : null]}>
                       {k.replace('min', ' min')}
                     </Text>
                   </TouchableOpacity>
@@ -149,216 +156,224 @@ export default function App() {
               </View>
             </View>
 
-            <View style={{ backgroundColor: COLORS.card, borderWidth: 1, borderColor: COLORS.bd, borderRadius: 16, padding: 14, marginBottom: 8 }}>
+            <View style={styles.card}>
               <ScoreRing score={LV?.v?.conf ?? 0} side={LV?.v?.d ?? 0} />
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 10 }}>
+              <View style={styles.rowBetween}>
                 <View>
-                  <Text style={{ fontSize: 11, fontWeight: '800', color: COLORS.up }}>{sideLabel(LV?.v?.d ?? 0)}</Text>
-                  <Text style={{ fontSize: 10, color: COLORS.mu }}>{LV?.v?.q ?? '-'}</Text>
+                  <Text style={[styles.side, { color: LV?.v?.d > 0 ? COLORS.up : LV?.v?.d < 0 ? COLORS.dn : COLORS.mu }]}>
+                    {sideLabel(LV?.v?.d ?? 0)}
+                  </Text>
+                  <Text style={styles.muted}>{LV?.v?.q ?? '-'}</Text>
                 </View>
                 <View style={{ alignItems: 'flex-end' }}>
-                  <Text style={{ fontSize: 10, color: COLORS.mu }}>{LV?.sym ?? '-'}</Text>
-                  <Text style={{ fontSize: 10, color: COLORS.mu }}>{LV?.tf ?? '-'}</Text>
-                  <Text style={{ fontSize: 10, color: COLORS.mu }}>{pay}%</Text>
+                  <Text style={styles.muted}>{LV?.sym ?? '-'}</Text>
+                  <Text style={styles.muted}>{LV?.tf ?? '-'}</Text>
+                  <Text style={styles.muted}>{pay}%</Text>
                 </View>
               </View>
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 10 }}>
-                <Text style={{ fontSize: 11, color: COLORS.mu }}>Entry</Text>
-                <Text style={{ fontSize: 11, color: COLORS.mu }}>{formatTime(LV?.tg ?? Date.now())}</Text>
+              <View style={styles.rowBetweenSpaced}>
+                <Text style={styles.muted}>Entry</Text>
+                <Text style={styles.muted}>{formatTime(LV?.tg ?? Date.now())}</Text>
               </View>
-              <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
-                <TouchableOpacity onPress={handleScan} disabled={scanning} style={{
-                  flex: 1, backgroundColor: LinearGradient ? undefined : COLORS.ac,
-                  paddingVertical: 14, borderRadius: 14, alignItems: 'center',
-                }}>
-                  <LinearGradient colors={[COLORS.ac, COLORS.ac2]} style={{ flex: 1, paddingVertical: 14, borderRadius: 14, alignItems: 'center' }}>
-                    <Text style={{ color: '#fff', fontWeight: '700', fontSize: 16 }}>
-                      {scanning ? '…' : t('scan')}
-                    </Text>
-                  </LinearGradient>
-                </TouchableOpacity>
-              </View>
-              {LV?.mk && (
-                <View style={{ marginTop: 8, padding: 8, backgroundColor: COLORS.chip, borderRadius: 10 }}>
-                  <Text style={{ fontSize: 10, color: COLORS.mu }}>{LV.mk}</Text>
+              <TouchableOpacity
+                onPress={handleScan}
+                disabled={scanning}
+                style={[styles.primaryButton, { marginTop: 10 }]}
+              >
+                <Text style={styles.primaryText}>{scanning ? '…' : t('scan')}</Text>
+              </TouchableOpacity>
+              {LV?.mk ? (
+                <View style={styles.note}>
+                  <Text style={styles.muted}>{LV.mk}</Text>
                 </View>
-              )}
+              ) : null}
             </View>
 
             <GaleCard lv={LV} t={t} gale={gale} stake={stake} mult={mult} pay={pay} />
-
             <View style={{ gap: 8, marginTop: 6 }}>
               <PatternChips patterns={LV?.v?.f ?? []} />
             </View>
-
-            <CandleChart candles={[]} width={SCREEN_WIDTH - 24} />
-
-            <TouchableOpacity onPress={handleScanAll} style={{ marginTop: 10, paddingVertical: 12, borderRadius: 14, backgroundColor: COLORS.chip, alignItems: 'center' }}>
-              <Text style={{ color: COLORS.ac, fontWeight: '600', fontSize: 14 }}>{t('all')}</Text>
+            <CandleChart candles={chartCandles} width={SCREEN_WIDTH - 24} />
+            <TouchableOpacity onPress={handleScanAll} style={styles.secondaryButton}>
+              <Text style={styles.accentText}>{t('all')}</Text>
             </TouchableOpacity>
-
-            <View style={{ marginTop: 8 }}>
-              <Text style={{ fontSize: 11, color: COLORS.mu }}>{t('disc')}</Text>
-            </View>
+            <Text style={[styles.muted, { marginTop: 8 }]}>{t('disc')}</Text>
           </>
         )}
+
         {tab === 'mkt' && (
           <View style={{ gap: 8 }}>
-            <TouchableOpacity onPress={handleScanAll} style={{
-              backgroundColor: COLORS.ac, paddingVertical: 14, borderRadius: 14, alignItems: 'center',
-            }}>
-              <LinearGradient colors={[COLORS.ac, COLORS.ac2]} style={{ flex: 1, paddingVertical: 14, borderRadius: 14, alignItems: 'center' }}>
-                <Text style={{ color: '#fff', fontWeight: '700', fontSize: 16 }}>{t('all')}</Text>
-              </LinearGradient>
+            <TouchableOpacity onPress={handleScanAll} style={styles.primaryButton}>
+              <Text style={styles.primaryText}>{t('all')}</Text>
             </TouchableOpacity>
-            <View style={{ backgroundColor: COLORS.card, borderWidth: 1, borderColor: COLORS.bd, borderRadius: 14, padding: 10, marginTop: 8 }}>
-              <Text style={{ fontSize: 11, fontWeight: '600', color: COLORS.mu }}>Pairs: {PAIRS.length}</Text>
+            <View style={styles.card}>
+              <Text style={styles.muted}>Pairs: {PAIRS.length}</Text>
               <FlatList
                 data={PAIRS}
                 keyExtractor={(item) => item}
+                scrollEnabled={false}
                 renderItem={({ item }) => (
-                  <TouchableOpacity style={{ flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 8, borderBottomWidth: 1, borderColor: COLORS.bd }}>
-                    <Text style={{ fontSize: 13 }}>{item}</Text>
-                    <Text style={{ fontSize: 11, color: COLORS.mu }}>{scoreChip(pair === item ? LV?.v?.conf ?? 0 : 0)}</Text>
+                  <TouchableOpacity style={styles.listRow}>
+                    <Text style={styles.rowText}>{item}</Text>
+                    <Text style={styles.muted}>{scoreChip(pair === item ? LV?.v?.conf ?? 0 : 0)}</Text>
                   </TouchableOpacity>
                 )}
               />
             </View>
-          </>
+          </View>
         )}
+
         {tab === 'jr' && (
           <View style={{ gap: 8 }}>
-            <View style={{ backgroundColor: COLORS.card, borderWidth: 1, borderColor: COLORS.bd, borderRadius: 14, padding: 12 }}>
+            <View style={styles.card}>
               <FlatList
                 data={jr}
                 keyExtractor={(item, i) => String(i)}
                 renderItem={({ item }) => (
-                  <View style={{ paddingVertical: 10, borderBottomWidth: 1, borderColor: COLORS.bd }}>
-                    <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-                      <Text style={{ fontWeight: '600', fontSize: 13 }}>{item.sym}</Text>
-                      <Text style={{ fontSize: 11, color: item.d > 0 ? COLORS.up : item.d < 0 ? COLORS.dn : COLORS.mu }}>
+                  <View style={styles.listRow}>
+                    <View style={styles.rowBetween}>
+                      <Text style={styles.rowText}>{item.sym}</Text>
+                      <Text style={{ color: item.d > 0 ? COLORS.up : item.d < 0 ? COLORS.dn : COLORS.mu }}>
                         {item.r || '…'}
                       </Text>
                     </View>
-                    <Text style={{ fontSize: 11, color: COLORS.mu }}>{item.tf} · {formatTime(item.tg || 0)}</Text>
+                    <Text style={styles.muted}>{item.tf} · {formatTime(item.tg || 0)}</Text>
                   </View>
                 )}
               />
             </View>
-            <TouchableOpacity onPress={clearJournal} style={{ paddingVertical: 12, borderRadius: 14, backgroundColor: COLORS.chip, alignItems: 'center', marginTop: 6 }}>
-              <Text style={{ color: COLORS.dn, fontWeight: '600', fontSize: 13 }}>{t('clr')}</Text>
+            <TouchableOpacity onPress={clearJournal} style={styles.secondaryButton}>
+              <Text style={styles.dangerText}>{t('clr')}</Text>
             </TouchableOpacity>
-          </>
+          </View>
         )}
+
         {tab === 'set' && (
           <ScrollView contentContainerStyle={{ gap: 10 }}>
-            <View style={{ backgroundColor: COLORS.card, borderWidth: 1, borderColor: COLORS.bd, borderRadius: 14, padding: 12 }}>
-              <Text style={{ fontSize: 11, fontWeight: '600', color: COLORS.mu, marginBottom: 8 }}>Broker</Text>
-              <Picker selectedValue={broker} style={{ width: '100%' }} onValueChange={setBroker}>
-                {Object.keys(BROKERS).map((b) => (
-                  <Picker.Item key={b} label={b} value={b} />
-                ))}
-              </Picker>
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 10 }}>
-                <Text style={{ fontSize: 11, fontWeight: '600', color: COLORS.mu }}>{t('pay')}</Text>
+            <View style={styles.card}>
+              <Text style={styles.label}>Broker</Text>
+              <OptionPicker
+                value={broker}
+                options={Object.keys(BROKERS)}
+                onChange={setBroker}
+                style={styles.pickerWide}
+              />
+              <View style={styles.rowBetweenSpaced}>
+                <Text style={styles.label}>{t('pay')}</Text>
                 <TextInput
                   value={String(pay)}
                   keyboardType="numeric"
-                  onChangeText={(v) => setPay(Math.min(99, Math.max(50, Number(v) || 90)))}
-                  style={{ width: 60, borderWidth: 1, borderColor: COLORS.bd, borderRadius: 8, padding: 8 }}
+                  onChangeText={(v) => setPay(Number(v) || 92)}
+                  style={styles.input}
                 />
               </View>
             </View>
-            <View style={{ backgroundColor: COLORS.card, borderWidth: 1, borderColor: COLORS.bd, borderRadius: 14, padding: 12 }}>
-              <Text style={{ fontSize: 11, fontWeight: '600', color: COLORS.mu, marginBottom: 8 }}>{t('ds')}</Text>
-              <Picker selectedValue={src} style={{ width: '100%' }} onValueChange={setSrc}>
-                <Picker.Item label="Demo" value="demo" />
-                <Picker.Item label="Twelve Data" value="twelve" />
-                <Picker.Item label="Binance" value="binance" />
-              </Picker>
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 10 }}>
-                <Text style={{ fontSize: 11, fontWeight: '600', color: COLORS.mu }}>{t('tz')}</Text>
-                <Picker selectedValue={tz} style={{ width: '100%' }} onValueChange={setTz}>
-                  <Picker.Item label="auto" value="auto" />
-                  <Picker.Item label="UTC" value="UTC" />
-                  <Picker.Item label="New York" value="America/New_York" />
-                </Picker>
+
+            <View style={styles.card}>
+              <Text style={styles.label}>{t('ds')}</Text>
+              <OptionPicker value={src} options={SOURCE_OPTIONS} onChange={setSrc} style={styles.pickerWide} />
+              <Text style={styles.label}>{t('tz')}</Text>
+              <OptionPicker value={tz} options={TZ_OPTIONS} onChange={setTz} style={styles.pickerWide} />
+            </View>
+
+            <View style={styles.card}>
+              <Text style={styles.label}>{t('gl')}</Text>
+              <View style={styles.rowBetweenSpaced}>
+                <Text style={styles.label}>{t('lv')}</Text>
+                <OptionPicker value={gale} options={galeOptions} onChange={setGale} style={styles.pickerNarrow} />
+              </View>
+              <View style={styles.rowBetweenSpaced}>
+                <Text style={styles.label}>{t('sk')}</Text>
+                <TextInput value={String(stake)} keyboardType="numeric" onChangeText={setStake} style={styles.input} />
+              </View>
+              <View style={styles.rowBetweenSpaced}>
+                <Text style={styles.label}>{t('mu')}</Text>
+                <TextInput value={String(mult)} keyboardType="numeric" onChangeText={setMult} style={styles.input} />
               </View>
             </View>
-            <View style={{ backgroundColor: COLORS.card, borderWidth: 1, borderColor: COLORS.bd, borderRadius: 14, padding: 12 }}>
-              <Text style={{ fontSize: 11, fontWeight: '600', color: COLORS.mu, marginBottom: 8 }}>{t('gl')}</Text>
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 8 }}>
-                <Text style={{ fontSize: 11, fontWeight: '600', color: COLORS.mu }}>{t('lv')}</Text>
-                <Picker selectedValue={String(gale)} style={{ width: 80 }} onValueChange={setGale}>
-                  <Picker.Item label={t('off')} value="0" />
-                  <Picker.Item label={t('g1')} value="1" />
-                  <Picker.Item label={t('g2')} value="2" />
-                </Picker>
-              </View>
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 8 }}>
-                <Text style={{ fontSize: 11, fontWeight: '600', color: COLORS.mu }}>{t('sk')}</Text>
-                <TextInput value={String(stake)} keyboardType="numeric" onChangeText={setStake}
-                  style={{ width: 60, borderWidth: 1, borderColor: COLORS.bd, borderRadius: 8, padding: 8 }} />
-              </View>
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-                <Text style={{ fontSize: 11, fontWeight: '600', color: COLORS.mu }}>{t('mu')}</Text>
-                <TextInput value={String(mult)} keyboardType="numeric" onChangeText={setMult}
-                  style={{ width: 60, borderWidth: 1, borderColor: COLORS.bd, borderRadius: 8, padding: 8 }} />
-              </View>
+
+            <View style={styles.card}>
+              <Toggle label={t('auto')} value={auto} onChange={setAuto} />
+              <Toggle label={t('kz')} value={kz} onChange={setKz} />
+              <Toggle label={t('skp')} value={skp} onChange={setSkp} />
+              <Toggle label={t('ind')} value={ind} onChange={setInd} />
             </View>
-            <View style={{ backgroundColor: COLORS.card, borderWidth: 1, borderColor: COLORS.bd, borderRadius: 14, padding: 12 }}>
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                <Text style={{ fontSize: 11, fontWeight: '600', color: COLORS.mu }}>{t('auto')}</Text>
-                <Switch value={auto} onValueChange={setAuto} />
-              </View>
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                <Text style={{ fontSize: 11, fontWeight: '600', color: COLORS.mu }}>{t('kz')}</Text>
-                <Switch value={kz} onValueChange={setKz} />
-              </View>
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                <Text style={{ fontSize: 11, fontWeight: '600', color: COLORS.mu }}>{t('skp')}</Text>
-                <Switch value={skp} onValueChange={setSkp} />
-              </View>
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                <Text style={{ fontSize: 11, fontWeight: '600', color: COLORS.mu }}>{t('ind')}</Text>
-                <Switch value={ind} onValueChange={setInd} />
-              </View>
+
+            <View style={styles.note}>
+              <Text style={styles.muted}>{t('gw')}</Text>
             </View>
-            <View style={{ marginTop: 8, padding: 10, backgroundColor: COLORS.chip, borderRadius: 10 }}>
-              <Text style={{ fontSize: 10, color: COLORS.mu }}>{t('gw')}</Text>
+            <View style={styles.card}>
+              <Text style={styles.muted}>{t('minq')}: {minq}</Text>
+              <Text style={styles.muted}>{t('ld')}: {lead}</Text>
+              <Text style={styles.muted}>{lang.toUpperCase()} · TH {TH[minq] || TH.medium}</Text>
             </View>
           </ScrollView>
         )}
       </ScrollView>
 
-      <View style={{ position: 'absolute', bottom: 0, left: 0, right: 0, backgroundColor: COLORS.card, borderTopWidth: 1, borderColor: COLORS.bd, paddingBottom: 12, paddingHorizontal: 8 }}>
-        <View style={{ flexDirection: 'row', justifyContent: 'space-around', paddingVertical: 6 }}>
-          {['scan', 'mkt', 'jr', 'set'].map((tName) => {
-            const active = tab === tName;
-            const labels = { scan: t('nScan'), mkt: t('nMkt'), jr: t('nJr'), set: t('nSet') };
-            const icons = { scan: '▶', mkt: '≡', jr: '📓', set: '⚙' };
-            return (
-              <TouchableOpacity
-                key={tName}
-                onPress={() => go(tName)}
-                style={{
-                  alignItems: 'center',
-                  paddingVertical: 6,
-                  backgroundColor: active ? COLORS.chip : 'transparent',
-                  borderRadius: 12,
-                  paddingHorizontal: 8,
-                }}
-              >
-                <View style={{ backgroundColor: active ? COLORS.ac : 'transparent', padding: 6, borderRadius: 10 }}>
-                  <Text style={{ color: active ? '#fff' : COLORS.mu, fontSize: 18 }}>{icons[tName]}</Text>
-                </View>
-                <Text style={{ fontSize: 10, fontWeight: '600', color: active ? COLORS.ac : COLORS.mu, marginTop: 2 }}>{labels[tName]}</Text>
-              </TouchableOpacity>
-            )}
-          )}
-        </View>
+      <View style={styles.tabBar}>
+        {['scan', 'mkt', 'jr', 'set'].map((name) => {
+          const active = tab === name;
+          const labels = { scan: t('nScan'), mkt: t('nMkt'), jr: t('nJr'), set: t('nSet') };
+          const icons = { scan: '>', mkt: '=', jr: 'J', set: 'S' };
+          return (
+            <TouchableOpacity
+              key={name}
+              onPress={() => setTab(name)}
+              style={[styles.tabItem, active ? styles.tabItemActive : null]}
+            >
+              <View style={[styles.tabIcon, active ? styles.tabIconActive : null]}>
+                <Text style={[styles.tabIconText, active ? styles.tabIconTextActive : null]}>{icons[name]}</Text>
+              </View>
+              <Text style={[styles.tabLabel, active ? styles.accentText : null]}>{labels[name]}</Text>
+            </TouchableOpacity>
+          );
+        })}
       </View>
     </SafeAreaView>
+  );
+}
+
+function Toggle({ label, value, onChange }) {
+  return (
+    <View style={styles.rowBetweenSmall}>
+      <Text style={styles.label}>{label}</Text>
+      <Switch value={value} onValueChange={onChange} />
+    </View>
+  );
+}
+
+function OptionPicker({ value, options, onChange, style }) {
+  const [open, setOpen] = useState(false);
+  const list = options.map((o) => (o && typeof o === 'object' ? o : { label: String(o), value: o }));
+  const current = list.find((o) => o.value === value);
+
+  return (
+    <View style={style}>
+      <TouchableOpacity style={styles.pickerButton} onPress={() => setOpen(true)}>
+        <Text style={styles.pickerText}>{current?.label ?? String(value)}</Text>
+      </TouchableOpacity>
+      <Modal transparent visible={open} animationType="fade" onRequestClose={() => setOpen(false)}>
+        <TouchableWithoutFeedback onPress={() => setOpen(false)}>
+          <View style={styles.backdrop}>
+            <View style={styles.modalBox}>
+              {list.map((o) => (
+                <TouchableOpacity
+                  key={String(o.value)}
+                  onPress={() => {
+                    onChange(o.value);
+                    setOpen(false);
+                  }}
+                  style={[styles.modalRow, o.value === value ? styles.modalRowActive : null]}
+                >
+                  <Text style={[styles.modalText, o.value === value ? styles.accentText : null]}>{o.label}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+          </View>
+        </TouchableWithoutFeedback>
+      </Modal>
+    </View>
   );
 }
 
@@ -377,3 +392,89 @@ function scoreChip(s) {
   if (!s) return '-';
   return `${s}/100`;
 }
+
+const styles = StyleSheet.create({
+  header: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    backgroundColor: COLORS.card,
+    borderBottomWidth: 1,
+    borderColor: COLORS.bd,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  logo: {
+    width: 32,
+    height: 32,
+    borderRadius: 10,
+    backgroundColor: COLORS.ac,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  logoText: { color: '#fff', fontWeight: 'bold', fontSize: 14 },
+  title: { fontWeight: '800', fontSize: 18, flex: 1, color: COLORS.ink },
+  linkText: { fontSize: 11, fontWeight: '600', color: COLORS.ac },
+  content: { paddingHorizontal: 12, paddingBottom: 90 },
+  card: {
+    backgroundColor: COLORS.card,
+    borderWidth: 1,
+    borderColor: COLORS.bd,
+    borderRadius: 14,
+    padding: 12,
+    marginTop: 8,
+  },
+  label: { fontSize: 11, fontWeight: '600', color: COLORS.mu },
+  muted: { fontSize: 10, color: COLORS.mu },
+  side: { fontSize: 11, fontWeight: '800' },
+  accentText: { color: COLORS.ac, fontWeight: '600', fontSize: 14 },
+  dangerText: { color: COLORS.dn, fontWeight: '600', fontSize: 13 },
+  rowBetween: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 10 },
+  rowBetweenSpaced: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 10 },
+  rowBetweenSmall: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 },
+  tfChip: { paddingHorizontal: 12, paddingVertical: 8, borderRadius: 20, backgroundColor: COLORS.chip },
+  tfChipActive: { backgroundColor: COLORS.ac },
+  tfText: { color: COLORS.mu, fontSize: 12, fontWeight: '600' },
+  tfTextActive: { color: '#fff' },
+  primaryButton: { backgroundColor: COLORS.ac, paddingVertical: 14, borderRadius: 14, alignItems: 'center' },
+  primaryText: { color: '#fff', fontWeight: '700', fontSize: 16 },
+  secondaryButton: { marginTop: 10, paddingVertical: 12, borderRadius: 14, backgroundColor: COLORS.chip, alignItems: 'center' },
+  note: { marginTop: 8, padding: 8, backgroundColor: COLORS.chip, borderRadius: 10 },
+  listRow: { paddingVertical: 8, borderBottomWidth: 1, borderColor: COLORS.bd },
+  rowText: { fontSize: 13, color: COLORS.ink },
+  input: { width: 70, borderWidth: 1, borderColor: COLORS.bd, borderRadius: 8, padding: 8, color: COLORS.ink },
+  pickerWide: { width: '100%', marginTop: 6 },
+  pickerNarrow: { width: 90 },
+  pickerButton: {
+    borderWidth: 1,
+    borderColor: COLORS.bd,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    backgroundColor: COLORS.card,
+  },
+  pickerText: { fontSize: 12, color: COLORS.ink },
+  backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.35)', justifyContent: 'center', alignItems: 'center' },
+  modalBox: { backgroundColor: '#fff', borderRadius: 14, padding: 8, width: '80%', maxHeight: '70%' },
+  modalRow: { paddingHorizontal: 12, paddingVertical: 12, borderRadius: 10 },
+  modalRowActive: { backgroundColor: COLORS.chip },
+  modalText: { fontSize: 13, color: COLORS.ink },
+  tabBar: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    right: 0,
+    backgroundColor: COLORS.card,
+    borderTopWidth: 1,
+    borderColor: COLORS.bd,
+    paddingBottom: 12,
+    paddingHorizontal: 8,
+  },
+  tabItem: { alignItems: 'center', paddingVertical: 6, borderRadius: 12, paddingHorizontal: 8 },
+  tabItemActive: { backgroundColor: COLORS.chip },
+  tabIcon: { padding: 6, borderRadius: 10 },
+  tabIconActive: { backgroundColor: COLORS.ac },
+  tabIconText: { color: COLORS.mu, fontSize: 18 },
+  tabIconTextActive: { color: '#fff' },
+  tabLabel: { fontSize: 10, fontWeight: '600', color: COLORS.mu, marginTop: 2 },
+});

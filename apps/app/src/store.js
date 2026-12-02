@@ -1,15 +1,14 @@
-/* Pure React Native store — no zustand, no async-storage (state resets on reload).
-   Add @react-native-async-storage/async-storage later if persistence is needed. */
+import { useSyncExternalStore } from 'react';
 
 const PAIRS = [
-  'EUR/USD','GBP/USD','USD/JPY','AUD/USD','USD/CAD','USD/CHF','NZD/USD',
-  'EUR/GBP','EUR/JPY','GBP/JPY','AUD/NZD','AUD/JPY',
-  'BTCUSDT','ETHUSDT','BNBUSDT','XRPUSDT','SOLUSDT','ADAUSDT','DOGEUSDT','LTCUSDT',
+  'EUR/USD', 'GBP/USD', 'USD/JPY', 'AUD/USD', 'USD/CAD', 'USD/CHF', 'NZD/USD',
+  'EUR/GBP', 'EUR/JPY', 'GBP/JPY', 'AUD/NZD', 'AUD/JPY',
+  'BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'XRPUSDT', 'SOLUSDT', 'ADAUSDT', 'DOGEUSDT', 'LTCUSDT',
 ];
 
 const BROKERS = {
   'Pocket Option': 92,
-  'Quotex': 85,
+  Quotex: 85,
   'IQ Option': 85,
   Other: 80,
 };
@@ -97,7 +96,7 @@ const LANG = {
   },
 };
 
-let state = {
+const initialState = {
   lang: 'en',
   broker: 'Pocket Option',
   pay: 92,
@@ -119,36 +118,56 @@ let state = {
   jr: [],
   feed: [],
   LV: null,
+  loaded: false,
 };
 
 const listeners = new Set();
+let state = { ...initialState };
 
-export const useStore = (selector) => {
-  const [, setTick] = React.useState(0);
-  React.useEffect(() => {
-    const unsub = () => {
-      listeners.add(force);
-      return () => listeners.delete(force);
-    };
-    const force = () => setTick((n) => n + 1);
-    listeners.add(force);
-    return () => listeners.delete(force);
-  }, []);
-  return selector(state);
+const subscribe = (fn) => {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+};
+const getSnapshot = () => state;
+const getServerSnapshot = () => state;
+const get = () => state;
+const set = (patch) => {
+  state = { ...state, ...patch };
+  listeners.forEach((fn) => fn());
 };
 
-// Expose imperative API for components that need it (mounted via a provider in App.js)
-// We keep a module-level mutable store and a setListeners.
-export const storeApi = {
-  get state() { return state; },
-  set(key, val) { state[key] = val; listeners.forEach((fn) => fn()); },
-  update(patch) { Object.assign(state, patch); listeners.forEach((fn) => fn()); },
-  subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-  t(k) { return LANG.en[k] || k; },
-  PAIRS, BROKERS, TF, TH, LANG,
+const actions = {
+  t: (k) => LANG.en[k] || k,
+  load: async () => set({ loaded: true }),
+  save: (patch) => set(patch),
+  update: (patch) => set(patch),
+  setPair: (pair) => set({ pair }),
+  setTf: (tf) => set({ tf }),
+  setPay: (pay) => set({ pay: Math.min(99, Math.max(50, Number(pay) || 92)) }),
+  setGale: (gale) => set({ gale: Math.max(0, Number(gale) || 0) }),
+  setLead: (lead) => set({ lead: Math.max(0, Number(lead) || 0) }),
+  setStake: (stake) => set({ stake: Math.max(0, Number(stake) || 0) }),
+  setMult: (mult) => set({ mult: Math.max(1, Number(mult) || 1) }),
+  setAuto: (auto) => set({ auto: Boolean(auto) }),
+  setKz: (kz) => set({ kz: Boolean(kz) }),
+  setSkp: (skp) => set({ skp: Boolean(skp) }),
+  setInd: (ind) => set({ ind: Boolean(ind) }),
+  setMinq: (minq) => set({ minq }),
+  setTz: (tz) => set({ tz }),
+  setSrc: (src) => set({ src }),
+  setOenv: (oenv) => set({ oenv }),
+  setBroker: (broker) => set({ broker, pay: BROKERS[broker] ?? 92 }),
+  setLang: (lang) => set({ lang }),
+  addJournal: (entry) => set({ jr: [entry, ...get().jr].slice(-100) }),
+  clearJournal: () => set({ jr: [] }),
+  setLV: (LV) => set({ LV }),
+  addFeed: (item) => set({ feed: [item, ...get().feed].slice(-10) }),
 };
+
+state = { ...state, ...actions };
+
+export function useStore() {
+  return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+}
 
 export { PAIRS, BROKERS, TF, TH, LANG };
-
-// React import is needed for useState/useEffect above; re-export for convenience.
-import React from 'react';

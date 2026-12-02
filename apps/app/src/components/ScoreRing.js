@@ -1,26 +1,29 @@
 import { View, Text, StyleSheet } from 'react-native';
-import { LinearGradient } from 'expo-linear-gradient';
 
 export default function ScoreRing({ score = 0, side = 0, size = 132 }) {
   const ringColor = side > 0 ? '#12a36a' : side < 0 ? '#e5484d' : '#5b5bf0';
+  const ringBase = side > 0 ? 'rgba(18,163,106,0.14)' : side < 0 ? 'rgba(229,72,77,0.14)' : 'rgba(91,91,240,0.14)';
   const pct = Math.max(0, Math.min(100, score));
-  const sweep = (pct / 100) * 360;
+  const centerSize = size / 2;
 
   return (
     <View style={styles.wrapper}>
-      <View style={[styles.ring, { width: size, height: size }]}>
-        <LinearGradient
-          colors={[ringColor, ringColor, '#eceffa', '#eceffa']}
-          start={{ x: 0.5, y: 0 }}
-          end={{ x: 0.5, y: 0 }}
-          style={styles.gradient}
-        />
-      </View>
-      <View style={styles.center}>
-        <Text style={[styles.value, { color: side > 0 ? '#12a36a' : side < 0 ? '#e5484d' : '#5b5bf0' }]}>
-          {pct}
-        </Text>
-        <Text style={styles.label}>/100</Text>
+      <View style={[styles.circle, { width: size, height: size, backgroundColor: ringBase }]}>
+        <View style={[styles.progress, { width: `${pct}%`, backgroundColor: ringColor }]} />
+        <View
+          style={[
+            styles.center,
+            {
+              width: centerSize,
+              height: centerSize,
+              borderRadius: centerSize / 2,
+              transform: [{ translateX: -centerSize / 2 }, { translateY: -centerSize / 2 }],
+            },
+          ]}
+        >
+          <Text style={[styles.value, { color: ringColor }]}>{pct}</Text>
+          <Text style={styles.label}>/100</Text>
+        </View>
       </View>
     </View>
   );
@@ -28,25 +31,23 @@ export default function ScoreRing({ score = 0, side = 0, size = 132 }) {
 
 const styles = StyleSheet.create({
   wrapper: { alignItems: 'center', justifyContent: 'center' },
-  ring: {
+  circle: {
     position: 'relative',
     borderRadius: 999,
     overflow: 'hidden',
-    backgroundColor: '#eceffa',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  gradient: {
+  progress: {
     position: 'absolute',
-    top: 0, left: 0, right: 0, bottom: 0,
-    borderRadius: 999,
-    // Safari/RN linear-gradient has no sweep; we fake a partial ring via opacity overlay
+    left: 0,
+    bottom: 0,
+    height: '100%',
   },
   center: {
     position: 'absolute',
-    top: '50%', left: '50%',
-    transform: [{ translateX: -size / 4 }, { translateY: -size / 4 }],
-    width: size / 2,
-    height: size / 2,
-    borderRadius: 999,
+    top: '50%',
+    left: '50%',
     backgroundColor: '#fff',
     alignItems: 'center',
     justifyContent: 'center',
@@ -56,6 +57,6 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.1,
     shadowRadius: 4,
   },
-  value: { fontSize: 26, fontWeight: '800', lineHeight: 1 },
+  value: { fontSize: 26, fontWeight: '800' },
   label: { fontSize: 11, color: '#6b7490', marginTop: 2 },
 });
