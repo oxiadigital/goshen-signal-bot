@@ -1,5 +1,5 @@
 {
-  "name": "goshen-monorepo",
+  "name": "goshen-bot-monorepo",
   "private": true,
   "version": "1.0.0",
   "description": "Goshen Signal Bot monorepo: React Native + Expo consumer app, Node.js + Express API server, and Chrome Manifest V3 extension",
@@ -15,3 +15,4 @@
     "extension:reload": "echo 'Reload the extension at chrome://extensions and reload the broker tab'"
   }
 }
+
