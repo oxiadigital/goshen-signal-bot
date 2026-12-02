@@ -1,0 +1,11 @@
+{
+  "name": "@goshen/extension",
+  "private": true,
+  "version": "1.6.0",
+  "description": "Goshen Signal Bot Chrome Manifest V3 extension",
+  "scripts": {
+    "extension:pack": "node -e \"const fs=require('fs'),zlib=require('zlib');const f=require('fs').readdirSync('.').filter(f=>!f.startsWith('node_modules'));const tar=require('tar');\" || echo 'pack manually: zip packages/extension/*'",
+    "lint": "echo 'no lint configured for extension'"
+  },
+  "devDependencies": {}
+}

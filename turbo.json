@@ -1,0 +1,20 @@
+{
+  "$schema": "https://turbo.build/schema.json",
+  "pipeline": {
+    "build": {
+      "dependsOn": ["^build"],
+      "outputs": ["dist/**", ".next/**", "build/**", "apps/app/dist/**"]
+    },
+    "dev": {
+      "cache": false
+    },
+    "lint": {
+      "outputs": []
+    },
+    "extension:pack": {
+      "outputs": ["dist/**", "*.zip"]
+    }
+  },
+  "globalEnv": ["EXPO_PUBLIC_API_URL"],
+  "globalProxy": ["/api"]
+}

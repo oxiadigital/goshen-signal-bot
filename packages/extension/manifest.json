@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Goshen Signal Bot",
+  "version": "1.6.0",
+  "description": "Reads the broker's own price ticks (OTC included), builds candles, shows entry signals with a gale plan, scans the market, and can place the broker's own orders.",
+  "permissions": ["storage", "clipboardWrite"],
+  "content_scripts": [
+    {
+      "matches": ["*://*.pocketoption.com/*", "*://*.po.market/*", "*://*.po.trade/*", "*://*.po.cash/*"],
+      "js": ["hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
+    },
+    {
+      "matches": ["*://*.pocketoption.com/*", "*://*.po.market/*", "*://*.po.trade/*", "*://*.po.cash/*"],
+      "js": ["engine.js", "panel.js"],
+      "run_at": "document_start"
+    }
+  ],
+  "icons": { "16": "icons/16.png", "48": "icons/48.png", "128": "icons/128.png" }
+}
