@@ -39,6 +39,20 @@ npm run start --workspace @goshen/app
 npm run dev --workspace @goshen/server
 ```
 
+## Open Feed (peer-assisted market data)
+
+Open Feed lets opted-in Chrome extensions share the broker data they already receive (live ticks + OHLC candle history) through the API server, so other extensions and the mobile app can read an accurate, broker-isolated feed without running a browser extension.
+
+- Extension: Settings → **Open Feed** → turn on *Share broker data* and set the relay URL (default `http://localhost:3001`). Off by default.
+- App: Settings → **Open Feed (peer-shared data)**. When on, `GET /api/candles` is requested with `p2p=1` and blends shared candles; off uses demo data.
+- Endpoints:
+  - `POST /api/p2p/ticks` — `{ broker, extId, ticks:[{symbol, ts, price}] }`
+  - `POST /api/p2p/bars` — `{ broker, extId, bars:[{symbol, period, t, o, h, l, c, v}] }`
+  - `GET /api/p2p/feed?broker=&symbol=&since=&excludeExtId=` — live ticks from peers
+  - `GET /api/p2p/status?broker=&symbol=` — contributor/tick/bar counts
+  - `GET /api/candles/:symbol?timeframe=1min&limit=300&broker=Pocket%20Option&p2p=1` — merged feed
+- Data is keyed per broker (`(broker, symbol)`), validated for recency, price conflicts and rate limits, and expires automatically (ticks ~60 s, bars ~12 h). No personal data is shared.
+
 ## Extension
 
 The Chrome extension lives in `packages/extension/` and is built with no external dependencies (inline vanilla JS).

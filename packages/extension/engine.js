@@ -25,9 +25,31 @@ function analyze(c){const f=[],add=(n,v)=>f.push({n,v});
  const bd=la.c-la.o;if(Math.abs(bd)>1.5*avg)add(bd>0?'Bullish displacement':'Bearish displacement',bd>0?1:-1);
  const e9=ema(c,9),e21=ema(c,21),n=c.length-1,up=e9[n]>e21[n];add(up?'EMA 9 above 21':'EMA 9 below 21',up?.5:-.5);
  const s7=sma(c,7),s20=sma(c,20),s50=sma(c,50);
- if(px>s7&&s7>s20&&s20>s50)add('SMA7 Buy',1);else if(px<s7&&s7<s20&&s20<s50)add('SMA7 Sell',-1);
- else if(px>s7)add('SMA7 Buy',.5);else if(px<s7)add('SMA7 Sell',-.5);
-  const st=stoch(c,14,3);if(st<20)add('Stoch '+st.toFixed(0),1);else if(st>80)add('Stoch '+st.toFixed(0),-1);
+ if(S.x7!==false){                                                       // Advanced option: SMA 7 (M7)
+  if(px>s7&&s7>s20&&s20>s50)add('SMA7 Buy',1);else if(px<s7&&s7<s20&&s20<s50)add('SMA7 Sell',-1);
+  else if(px>s7)add('SMA7 Buy',.5);else if(px<s7)add('SMA7 Sell',-.5)}
+ if(S.x20){                                                              // Advanced option: SMA 20/50 (M20) trend
+  if(px>s20&&px>s50&&s20>s50)add('SMA 20/50 uptrend',1);else if(px<s20&&px<s50&&s20<s50)add('SMA 20/50 downtrend',-1)}
+ if(S.xst!==false){                                                      // Advanced option: Stochastic (14,3)
+  const st=stoch(c,14,3);if(st<20)add('Stoch '+st.toFixed(0),1);else if(st>80)add('Stoch '+st.toFixed(0),-1)}
  return{score:f.reduce((s,x)=>s+x.v,0),f}}
-function verdict(a){const s=a.score,conf=Math.min(100,Math.round(Math.abs(s)/8*100)),th=TH[S.minq],d=s>=th?1:s<=-th?-1:0;
+function verdict(a){const s=a.score,dv=S.x20?9:8,conf=Math.min(100,Math.round(Math.abs(s)/dv*100)),th=TH[S.minq]*dv/8,d=s>=th?1:s<=-th?-1:0;   // the M20 option adds one more possible point
  return{d,conf,q:conf>=70?'high':conf>=50?'medium':'low',f:a.f,agree:`${a.f.filter(x=>Math.sign(x.v)===Math.sign(s)).length}/${a.f.length}`}}
+
+/* ---- Smart gale (Advanced option) ---- */
+function trendScore(c){ // slow trend only: market structure (+-2), SMA 7 vs 20 (+-1), SMA 20/50 (+-1)
+ let t=0;const[H,Lw]=swings(c);
+ if(H.length>=2&&Lw.length>=2){const h1=c[H[H.length-2]].h,h2=c[H[H.length-1]].h,l1=c[Lw[Lw.length-2]].l,l2=c[Lw[Lw.length-1]].l;if(h2>h1&&l2>l1)t+=2;else if(h2<h1&&l2<l1)t-=2}
+ const px=c[c.length-1].c,a7=sma(c,7),a20=sma(c,20),a50=sma(c,50);
+ if(px>a7&&a7>a20)t+=1;else if(px<a7&&a7<a20)t-=1;
+ if(px>a20&&px>a50&&a20>a50)t+=1;else if(px<a20&&px<a50&&a20<a50)t-=1;
+ return t}
+function smartGale(c,dir,c0){ // c = candles now (after the lost entry), c0 = candles before the FIRST entry, dir = +1 BUY / -1 SELL of the lost step
+ const ok=c0&&c0.length>=60,tn=trendScore(c),t0=ok?trendScore(c0):tn,st=x=>x>=2?1:x<=-2?-1:0,sn=st(tn),s0=st(t0);
+ let adv=0;if(ok){const w=c0.slice(-20),atr=w.reduce((a,x)=>a+Math.abs(x.c-x.o),0)/w.length||1e-9;adv=-dir*(c[c.length-1].c-c0[c0.length-1].c)/atr} // how far price moved against us since the entry, in average candle bodies
+ const conf=Math.min(100,Math.round(Math.abs(tn)/4*100)),r=(act,d)=>({act,d,conf,tn,t0,adv});
+ if(sn===-dir&&s0!==-dir&&(-dir*tn>=3||adv>=2.5))return r('flip',-dir);   // the trend turned against us since the entry (strong, or price is running away): rollover
+ if(adv>=2.5)return r('skip',0);                                          // price is running against us but no confirmed new trend: insurance
+ if(sn===dir)return r('same',dir);                                        // the trend backs our direction: gale as planned
+ if(sn===0&&s0===0)return r('same',dir);                                  // no trend before, none now: nothing changed
+ return r('skip',0)}                                                      // trend faded or turned unclear: insurance, no doubled stake

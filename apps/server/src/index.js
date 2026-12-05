@@ -6,6 +6,7 @@ const morgan = require('morgan');
 
 const signalsRoutes = require('./routes/signals');
 const candlesRoutes = require('./routes/candles');
+const p2pRoutes = require('./routes/p2p');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -21,6 +22,7 @@ app.get('/health', (_req, res) => {
 
 app.use('/api/signals', signalsRoutes);
 app.use('/api/candles', candlesRoutes);
+app.use('/api/p2p', p2pRoutes);
 
 app.use((err, _req, res, _next) => {
   if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {

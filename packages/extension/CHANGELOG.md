@@ -5,6 +5,535 @@ All notable changes to this extension are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [SemVer](https://semver.org/).
 Version numbers match `manifest.json` and `README.txt`.
 
+## [1.11.0] - 2026-12-04
+
+### Added
+- **Open Feed (opt-in, off by default).** Settings → Open Feed shares the broker ticks and candle history the extension already receives with the Goshen relay, so other Goshen extensions and the mobile app can read the same broker's feed. The phone app cannot run a browser extension, so the relay is its path to real market data. New globals: `P2POUT`, `p2pSinceBy`, `p2pIn`, `p2pPeers`, `p2pSent`, `p2pBarsSent`; new state `S.shareP2p` and `S.p2pUrl`; `S.extId` generated once on load.
+- **Conflict handling.** Incoming peer ticks are dropped when the local broker feed has a tick within 2 s whose price differs by more than 0.5% (the extension prefers its own broker). Peer ticks never move the broker clock (`off`). The relay rejects stale ticks, > 5% jumps, duplicate bars and conflicting bar closes per `(broker, symbol)`.
+
+### Changed
+- `tick(a, ts, p, src)` now takes a source: `p2p` ticks are validated against the local feed and counted, other ticks are buffered for sharing when Open Feed is on. Only `src !== 'p2p'` ticks update `off`.
+- The Settings screen gains an **Open Feed** card: a share toggle, a relay URL input (`#p2pw` shows sent ticks/bars, peers and received ticks).
+- The "never transmit data off-device" invariant is now "except the opt-in Open Feed, market data only"; the privacy policy documents the opt-in sharing.
+
+### Code changes
+```diff
+# panel.js
+-var S = { ..., tab: 'sig', pos: null, jr: [] };
++var S = { ..., tab: 'sig', pos: null, shareP2p: false, p2pUrl: '', extId: '', jr: [] };
++var P2POUT = [], p2pBusy = false, ..., p2pSinceBy = {}, p2pIn = 0, p2pPeers = 0, ...
++function brokerId() { ... }
++function p2pPost(path, body) { ... }
++function p2pEnsureId() { ... }
++function p2pFlushTicks() { ... POST /api/p2p/ticks ... }
++function p2pShareBars() { ... POST /api/p2p/bars ... }
++function p2pPull() { ... GET /api/p2p/feed ... tick(t.symbol, t.ts, t.price, 'p2p') ... }
++function p2pDraw() { ... }   function p2pTick() { ... }
++function p2pFetchJson(url, opts) { ... chrome.runtime.sendMessage({gsbP2pFetch:1, url, opts}) ... }
+-function tick(a, ts, p) {
++function tick(a, ts, p, src) {
++  if (src === 'p2p') { ...drop on local conflict...; p2pIn++; }
++  else if (S.shareP2p && S.extId && P2POUT.length < 500) { P2POUT.push({ symbol: a, ts: Math.floor(ts / 1000), price: p }); }
+-  if (ts > lastMax) { lastMax = ts; off = ts - Date.now(); }
++  if (src !== 'p2p' && ts > lastMax) { lastMax = ts; off = ts - Date.now(); }
+@@ Settings HTML
++  <div class=card><h3>Open Feed</h3>
++   <label class="set"><span>Share broker data with other Goshen users</span><input type=checkbox data-k=shareP2p></label>
++   <div class=set><span>Relay URL</span><input data-k=p2pUrl type=text placeholder="http://localhost:3001"></div>
++   <div class=m id=p2pw>Open Feed off: nothing leaves this device.</div>
+@@ [data-k] onchange
++      if (k === 'shareP2p') { P2POUT = []; p2pBarIdx = 0; p2pNote = ''; if (S.shareP2p) p2pEnsureId(); p2pDraw(); }
++      if (k === 'p2pUrl') { p2pNote = ''; p2pDraw(); }
+@@ ui()
++  p2pTick();
+@@ boot
+-load().then(() => { detectBrokerTz(); build(); ... });
++load().then(() => { p2pEnsureId(); detectBrokerTz(); build(); ... p2pDraw(); ui(); ... });
+```
+
+```diff
+# manifest.json
++  "host_permissions": ["http://localhost/*", "http://127.0.0.1/*"],
++  "background": { "service_worker": "background.js" },
+```
+
+New files: `packages/extension/background.js` (MV3 service worker that proxies Open Feed relay requests so the broker page's CSP cannot block them; allows only `http(s)://`). Server-side relay lives in `apps/server/src/lib/p2p.js` and `apps/server/src/routes/p2p.js`.
+
+## [1.10.3] - 2026-12-03
+
+Applied to both `goshen-signal-bot-extension/` and `goshen-bot-monorepo/packages/extension/`.
+
+### Fixed
+- **Auto trade: a gale shown in the journal but never placed.** `stepTrade()` blocked every gale once the journal entry had *any* result, so an entry already judged `L` could stop a gale that was still due. The guard now blocks only when the gale was genuinely already recorded: the entry is unresolved (`je.r === '?'`), was skipped (`je.sk`), or its candle is already in the journal (`je.ev` contains `k + 1`). A plain entry loss no longer pre-empts the next gale.
+- **Auto trade: journal recorded gales that were never sent.** If a gale's 10 s placement window was missed (background tab throttling, a socket reconnect, a slow frame), `stepTrade()` cancelled the cycle but `resolveAll()` still judged that gale from the candles. A missed gale is now recorded on the entry (`je.miss = k`) and `resolveAll()` stops at it (`k >= e.miss`), so the journal keeps only the gales that were actually placed.
+- **Auto trade: gale placed count tracked.** `logSig()` stores `pk: 0`; when an order is sent, `stepTrade()` finds the entry by its first candle (`tg0`, not the gale candle) and stores `je.pk = b.k`. This is the placed-gale index the guard and journal can rely on.
+
+### Journal / UI
+- The entry summary shows `· G<n> not placed (window missed)` when a gale window was missed, so it is clear why the broker has no order for a gale.
+
+### Code changes
+```diff
+# panel.js
+-  const e = { ..., sm: S.sg ? 1 : 0 };
++  const e = { ..., sm: S.sg ? 1 : 0, pk: 0 };
+@@ resolveAll
++        if (e.miss != null && k >= e.miss) { e.ev = ev; e.r = 'L'; e.pl = -+lost.toFixed(2); ch = 1; return; }
+@@ stepTrade (armed)
+-      const je = S.jr.find(x => x.a === b.a && x.tf === b.tf && x.tg === b.tg && !x.r && !x.sent);
+-      if (je) { je.sent = true; save(); }
++      const je = S.jr.find(x => x.a === b.a && x.tf === b.tf && x.tg === b.tg0 && !x.r);
++      if (je) { je.sent = true; je.pk = b.k; save(); }
+@@ stepTrade (armed, missed window)
++      const je = S.jr.find(x => x.a === b.a && x.tf === b.tf && x.tg === b.tg0 && !x.r);
++      if (je && b.k > 0) { je.miss = b.k; save(); }
+@@ stepTrade (placed, lost)
+-      if (je && je.r) { ... return; }
++      if (je && (je.r === '?' || je.sk || (je.ev || []).some(x => x.k === b.k + 1))) { ... return; }
+@@ jrRow
++  ${e.miss != null ? ' · G' + e.miss + ' not placed (window missed)' : ''}
+```
+
+New files: none.
+
+## [1.10.2] - 2026-12-03
+
+Applied to both `goshen-signal-bot-extension/` and `goshen-bot-monorepo/packages/extension/`.
+
+### Changed
+- **Market scan rows wrap instead of scrolling sideways.** A long signal line (pair, payout, bars, side, confidence, and the `skipped (gale running)` tag) now wraps to a second line (`white-space:normal; overflow-wrap:anywhere; flex:1 1 auto`) instead of being clipped with an ellipsis, so no horizontal scrollbar appears. The copy button stays pinned top-right (`align-items:flex-start`).
+- **Less space before the copy buttons.** The gap in the Signal-tab signal row (`.sigrow`) and the Market row (`.mktline`) is reduced from 8px to 4px.
+
+### Code changes
+```diff
+# panel.js
+-.sigrow{display:flex;align-items:center;gap:8px}
++.sigrow{display:flex;align-items:center;gap:4px}
+-.mktline{display:flex;justify-content:space-between;gap:8px}
++.mktline{display:flex;justify-content:space-between;align-items:flex-start;gap:4px}
+-.mktline>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
++.mktline>span{min-width:0;flex:1 1 auto;white-space:normal;overflow-wrap:anywhere;line-height:1.35}
+```
+
+New files: none.
+
+## [1.10.1] - 2026-12-03
+
+Applied to both `goshen-signal-bot-extension/` and `goshen-bot-monorepo/packages/extension/`. First release of the 1.10 line to the two roots; it also fixes the 1.10.0 bugs reported from the update build.
+
+### Fixed
+- **Market scan: signals shown but not placed / placed at the wrong entry.** A round kept `SCAN.res` after it auto-stopped, so a stale signal could be shown and "Add" placed it at a later candle. The round now clears `SCAN.res` on restart, and a blocked pair is tagged (`SCAN.res[c].blk = 1`) and labelled `· skipped (gale running)` instead of silently missing.
+- **Market scan: expired rows / Add during the wait.** `drawMkt()` now expires rows and disables Add whenever the scanner is not actively scanning (`exp = !SCAN.on`), while the button and badge still show "Scanning" until Stop (`scanning = SCAN.on || SCAN.hit`).
+- **Smart gale: a skipped gale was not marked lost.** `resolveAll()` set `e.r = 'S'`; it now sets `e.r = 'L'` with `e.sk = 1`, so the skipped stake counts as a loss and the day stats/Recent/Records stay honest. The `· S n` field was dropped from the stats lines.
+- **Smart gale: g2 shown as "skip" but an order still placed (at the g1 amount).** `stepTrade()` and the journal resolved the gale independently. `autoTrade()` now calls `resolveAll()` before `stepTrade()` and `stepTrade()` reads the journal's snapshotted decision (`je.nx`, matched on `je.nx.k === b.k + 1`), falling back to `galeDecision()` only when the journal has none; if the journal already resolved the entry (`je.r`) the trade is stopped. Orders and the record now always agree.
+
+### Added
+- **Settings > Advanced options** (collapsed card): Stochastic (14,3) `xst` (default on), SMA 7 / M7 `x7` (default on), SMA 20/50 / M20 `x20` (default off, +/-1 when price is beyond both averages and they are in order), Smart gale `sg` (default off). Changes rescore immediately.
+- **Smart gale** (`smartGale()`, `trendScore()` in `engine.js`; `galeDecision()` in `panel.js`): after a lost entry, before each gale, compares the trend with the trend before the first entry and how far price moved against the entry. Trend backs the trade = gale as planned; trend strongly against / price running away = rollover; faded or unclear = insurance (skip). Snapshotted with the signal (`sm`).
+- **Gale decision card** in the Signal tab: direction, stake, time and reason for the newest gale call.
+- Journal: flipped steps show a rollover arrow, skipped steps show a shield; a skipped cycle is recorded as `L`.
+- Backtest: each line tagged Smart gale ON/OFF plus a comparison line.
+
+### Changed
+- `engine.js`: SMA 7 and Stochastic votes are gated by `S.x7` / `S.xst`; `verdict()` divides by 9 instead of 8 (scaling the thresholds) only when M20 is on.
+- `logSig()` stores `sm`; `armTrade()` stores `sm` and `tg0`; `armPending()` passes `e.sm`.
+- Gale cap is `b.k < b.g` (entry + 2 gales for cap 2); a gale may be placed up to 10 s after the losing candle, an entry only within 2.5 s.
+- Performance: debounced rescan (`rescanSoon`), cached `candles()` (`CC`/`DBV`/`BV`), throttled timezone probe (`tzEvery`), backtest analyses each candle once over the last 800.
+
+### Code changes (key hunks)
+```diff
+# panel.js
+-  if (LV && LV.mk && LV.mk.startsWith('No live ticks') && LV.a === a) { lastB = -1; setTimeout(scan, 50); }
++  if (LV && LV.mk && LV.mk.startsWith('No live ticks') && LV.a === a) { lastB = -1; rescanSoon(); }
++function rescanSoon(ms = 80) { if (rescanT) return; rescanT = setTimeout(() => { rescanT = 0; scan(); }, ms); }
+@@ resolveAll
+-        if (dec.act === 'skip') { ev.push({ ts, skip: 1 }); e.ev = ev; e.r = 'S'; ... }
++        if (dec.act === 'skip') { ev.push({ ts, skip: 1 }); e.ev = ev; e.r = 'L'; e.sk = 1; e.pl = -+lost.toFixed(2); ch = 1; return; }
+@@ dayStats / #st2
+-    `... W ${n('W')} · G1 ${n('G1')} · G2 ${n('G2')} · S ${n('S')} · L ${n('L')} ...`
++    `... W ${n('W')} · G1 ${n('G1')} · G2 ${n('G2')} · L ${n('L')} ...`
+@@ stepTrade
++      const je = S.jr.find(x => x.a === b.a && x.tf === b.tf && x.tg === b.tg0);
++      if (je && je.r) { if (primary) cycleDone(); else b.done = true; return; }
++      if (b.sm) dec = (je && je.nx && je.nx.k === b.k + 1) ? { act: je.nx.act, d: je.nx.d } : galeDecision(cs, b.d, b.tg0, nextTs);
+@@ autoTrade
++  if (AT.st || ATQ.length) resolveAll();
+   armPending(now);
+@@ drawMkt
+-  const exp = !(SCAN.on || SCAN.hit);
++  const exp = !SCAN.on;
++  ... ${r.blk && v && v.d ? ' · skipped (gale running)' : ''}
+@@ scanStep (round restart)
++  SCAN.res = {};
+@@ autoTradeSignal
++  if (signalBlocked(...)) { sc.blk = 1; return false; }
+```
+
+```diff
+# engine.js
+- const s7=sma(c,7),s20=sma(c,20),s50=sma(c,50);
+- if(px>s7&&s7>s20&&s20>s50)add('SMA7 Buy',1);...
++ if(S.x7!==false){ ...same SMA 7 votes... }
++ if(S.x20){ if(px>s20&&px>s50&&s20>s50)add('SMA 20/50 uptrend',1);else if(px<s20&&px<s50&&s20<s50)add('SMA 20/50 downtrend',-1) }
++ if(S.xst!==false){ ...same Stochastic votes... }
+- function verdict(a){const s=a.score,conf=...,th=TH[S.minq],...
++ function verdict(a){const s=a.score,dv=S.x20?9:8,conf=Math.min(100,Math.round(Math.abs(s)/dv*100)),th=TH[S.minq]*dv/8,...
++ function trendScore(c){...}   function smartGale(c,dir,c0){...}
+```
+
+New files: none.
+
+## [1.9.1] - 2026-12-03
+
+Applied to both `goshen-signal-bot-extension/` and `goshen-bot-monorepo/packages/extension/`.
+
+### Added
+- Timeframe buttons in Signal screen now show tooltips on hover with the exact timeframe.
+- Records card in Journal now shows a summary row per day with win/gale/loss counts and net profit/loss with and without gale.
+
+### Fixed
+- Market scan button now correctly shows "Scan market" (not "Scanning...") when auto-stopped waiting for next candle; only shows "Scanning..." while actively scanning.
+
+### Code changes
+
+`panel.js`:
+```diff
+@@ Signal timeframe buttons
+- <button data-tf=1>1 min</button>
++ <button data-tf=1 title="1 minute timeframe">1 min</button>
+...
+@@ drawJBook
++ function dayStats(entries) { ... }
++ ... + dayStats(groups[k]) + ...
+@@ CSS
++ .jbstat{font-size:11px;color:var(--mu);margin-top:4px;padding-top:4px;border-top:1px dashed var(--bd)}
+@@ drawMkt button state
++ ms.disabled = SCAN.on; msl.textContent = SCAN.on ? 'Scanning' : 'Scan market';
+```
+
+`CHANGELOG.md`: new section only.
+
+New files: none.
+
+## [1.9.0] - 2026-12-02
+
+Applied to both `goshen-signal-bot-extension/` and `goshen-bot-monorepo/packages/extension/`.
+
+### Added
+- Market scan button shows "Scanning..." with animated dots while running; Stop button disabled when idle.
+- Scan stop clears signal badge and marks rows as Expired; Add signal disabled when stopped.
+- Ignore now cancels caught journal/pending trades when Auto trade signals is on (via `cancelMarketTrade()`).
+- Journal split into Recent (stats + newest) and Records (full grouped by date) cards; JBook toggle removed.
+- Settings About card with creator OXiA Digital, contact dev@oxia.digital, website http://oxia.digital/agency, and Donate button.
+- Solid/ghost buttons get gradient hover border; disabled buttons never get it.
+- Scan button disabled while scanning; Stop disabled when idle; Add signal disabled when expired.
+
+### Changed
+- `signalBlocked()` used by both Signal scan and Market paths; Market paths call `resolveAll()` before gating.
+- Market scan detail shows "Expired" instead of countdown when stopped; Add signal disabled.
+- Ignore in Market now calls `cancelMarketTrade()` when `S.ac` or unresolved entry exists, removing `!e.r` journal entries, `AT`/`ATQ`, and `LV`.
+- Journal screen split into Recent (newest 8) and Records (all, grouped by date) cards; JBook toggle removed.
+- Solid/ghost buttons get gradient hover border; disabled buttons never get it.
+
+### Code changes
+
+`panel.js`:
+```diff
++const ms = $('#ms'), msl = $('#msl'), msd = $('#msd'), mx = $('#mx');
++if (ms) { ms.disabled = SCAN.on; ms.setAttribute('aria-busy', SCAN.on ? 'true' : 'false'); }
++if (msl) msl.textContent = SCAN.on ? 'Scanning' : 'Scan market';
++if (msd) msd.hidden = !SCAN.on;
++if (mx) mx.disabled = !SCAN.on;
+@@ drawMkt badge
+-  bd.hidden = !sig;
++  bd.hidden = !sig || !SCAN.on;
+@@ drawMkt rows
++  const exp = !SCAN.on;
++  cls += exp ? ' expired' : '';
++  <span class="mktcd${exp ? ' expired' : ''}">${exp ? 'Expired' : cd}</span>
++  <button class=go ...${exp ? ' disabled' : ''}>Add signal</button>
++  <button class=solid ...>Ignore</button>
+@@ mktOpen interval
++  if (!SCAN.on) { if (el) el.textContent = 'Expired'; mktClose(); return; }
+@@ mktAct ignore
++  if (S.ac || S.jr.some(e => e.a === code && !e.r)) { cancelMarketTrade(code); ... }
++  if (!SCAN.on) return;  // block Add when expired
+@@ mktClose
+-  if (!mktSel) return;
++  // always redraw
+@@ scanStep auto-stop
+-  drawMkt();
++  mktClose();
+@@ UI handlers
+-  $('#mx').onclick = () => { SCAN.on = false; SCAN.hit = false; mktNote = ''; drawMkt(); };
++  $('#mx').onclick = () => { SCAN.on = false; SCAN.hit = false; mktNote = ''; mktClose(); };
++  $('#ms').onclick = () => { if (SCAN.on) return; SCAN.on = true; scanStart(); };
++  $('#dn').onclick = () => { window.open('mailto:dev@oxia.digital?subject=Support%20Goshen%20Signal%20Bot', '_blank', 'noopener'); };
++  // removed #jb handler
+@@ draw()
++  drawJBook();
+@@ Journal HTML
+-  JBook toggle + hidden #jbk
++  Recent card + Records card (always visible)
+@@ Settings HTML
++  About card with creator/contact/website + Donate button
+@@ CSS
++  :is(.solid,.ghost):hover:not(:disabled){border:1px solid transparent;background:linear-gradient(var(--chip),var(--chip)) padding-box,linear-gradient(135deg,var(--g1),var(--g2)) border-box}
++  :is(.go,.solid,.ghost):disabled{opacity:.45;cursor:not-allowed}
++  .dots animation with prefers-reduced-motion
++  .mktcd.expired{color:var(--dn)} .mktrow.expired{opacity:.72}
+```
+
+`AGENTS.md` / `README.txt` / `manifest.json` / `package.json` — version bump to 1.9.0 and docs updated.
+
+`CHANGELOG.md`: new section only; no released entries rewritten.
+
+New files: none.
+
+## [1.8.1] - 2026-12-02
+
+Applied to both `goshen-signal-bot-extension/` and `goshen-bot-monorepo/packages/extension/`.
+
+### Fixed
+- Market Auto trade signals and manual **Add signal** now use the same gale-cycle skip rule as the Signal tab (`signalBlocked()`), so a pair is not re-armed every minute while its previous entry/gale chain is still running.
+- Entry and gale amounts now use the stake/multiplier snapshot saved with the signal, matching the journal P/L even if Settings change mid-cycle.
+
+### Changed
+- Removed the Market-only `!e.r` pair guard; `signalBlocked()` is the single rule used by Signal scan and both Market arming paths.
+
+### Code changes
+
+`panel.js`:
+```diff
++function signalBlocked(a, tf, tg, now) {                           // one gale rule for Signal scan and Market signals
++  if (!S.skp) return false;
++  const st = tf * 60000;
++  if (S.jr.some(e => !e.r && e.a === a && e.tf === tf && e.tg !== tg
++    && tg < e.tg + (e.g + 1) * st && e.tg < tg + (S.gale + 1) * st
++    && now < e.tg + (e.g + 3) * st)) return true;
++  if (AT.st && AT.a === a && AT.tf === tf && AT.tg !== tg && now < AT.tg + (AT.g + 3) * st) return true;
++  return ATQ.some(b => b.a === a && b.tf === tf && b.tg !== tg && now < b.tg + (b.g + 3) * st);
++}
+@@ scan
+-  const bz = S.skp && v.d && S.jr.some(e => !e.r && e.a === a && e.tf === S.tf && e.tg !== tg && tg < e.tg + (e.g + 1) * st && e.tg < tg + (S.gale + 1) * st && now < e.tg + (e.g + 3) * st);
++  const bz = signalBlocked(a, S.tf, tg, now);
+@@ autoTradeSignal
+-  if (S.jr.some(e => e.a === code && e.tf === S.tf && !e.r && !e.sent)) return false;   // one unplaced entry per pair at a time
++  if (signalBlocked(code, S.tf, tg, now)) return false;
+@@ mktAct
++  resolveAll();
++  if (signalBlocked(code, S.tf, tg, now)) {
++    mktNote = `${CAT[code].label} skipped: gale cycle still running`;
++    mktSel = ''; drawMkt(); return;
++  }
+@@ armTrade
+-function armTrade(a, d, tg, g = S.gale) {
++function armTrade(a, d, tg, g = S.gale, stake = S.stake, mult = S.mult) {
+-  const b = { a, tf: 1, d, k: 0, g: Math.max(0, Number(g) || 0), tg, st: 'armed', rf: 0, msg: ... };
++  const b = { a, tf: 1, d, k: 0, g: Math.max(0, Number(g) || 0), stake: Number(stake) || S.stake, mult: Number(mult) || S.mult, tg, st: 'armed', rf: 0, msg: ... };
+@@ armPending
+-    armTrade(e.a, e.d, e.tg, e.g);
++    armTrade(e.a, e.d, e.tg, e.g, e.st, e.mu);
+@@ stepTrade
+-      const amount = S.stake * Math.pow(S.mult, b.k);
++      const amount = b.stake * Math.pow(b.mult, b.k);
+@@ scanStep
++  resolveAll();
+```
+
+`AGENTS.md` / `README.txt`:
+```diff
+- place `openOrder` (stake x mult^k) ...
++ place `openOrder` (entry stake x multiplier^k, snapshotted with the signal) ... `signalBlocked()` is the single skip rule shared by Signal scan and Market signals ...
+- (one unplaced entry per pair at a time)
++ With "Skip signals during a gale cycle" on, a pair whose gale chain is still running is skipped by both Market paths, exactly like the Signal tab.
+```
+
+`manifest.json` / `README.txt` / monorepo-only `package.json`:
+```diff
+-  "version": "1.8.0",
++  "version": "1.8.1",
+-GOSHEN SIGNAL BOT - Chrome extension (v1.8.0)
++GOSHEN SIGNAL BOT - Chrome extension (v1.8.1)
+```
+
+Verification: temporary Node harness drove the real placement functions with a fake clock. Before the fix: 15 orders with repeated same-pair cycles; after: 3 orders (`1`, `2.2`, `4.84`) with `S.skp` on, and repeats restored with `S.skp` off. Harness was not shipped.
+
+New files: none.
+
+## [1.8.0] - 2026-12-02
+
+Applied to both `goshen-signal-bot-extension/` and `goshen-bot-monorepo/packages/extension/`.
+
+### Changed
+- Renamed Auto-bet / Auto catch wording and identifiers to Auto trade equivalents in code, UI, and docs. Historical changelog entries keep their original wording.
+- Auto trade now uses the gale cap saved on each armed entry instead of the live Settings value, so changing Gale after a signal is armed cannot change that signal's plan.
+
+### Fixed
+- A new signal can be logged for a pair once the previous entry has been placed: scanner/Add guards now reject only unplaced journal entries (`!e.r && !e.sent`) instead of every unresolved entry.
+
+### Docs
+- README, AGENTS, panel UI copy, and version strings now use Auto trade terminology; docs describe one unplaced entry per pair and the per-signal gale cap.
+
+### Code changes
+
+`panel.js`:
+```diff
+-function armBet(a, d, tg) {
++function armTrade(a, d, tg, g = S.gale) {
+-  const b = { a, tf: 1, d, k: 0, tg, st: 'armed', rf: 0, msg: `Armed ${d > 0 ? 'CALL' : 'PUT'} ${a} @ ${fm(tg)}` };
++  const b = { a, tf: 1, d, k: 0, g: Math.max(0, Number(g) || 0), tg, st: 'armed', rf: 0, msg: `Armed ${d > 0 ? 'CALL' : 'PUT'} ${a} @ ${fm(tg)}` };
+-    armBet(e.a, e.d, e.tg);
++    armTrade(e.a, e.d, e.tg, e.g);
+-    if (b.k < S.gale) { b.k++; b.tg += b.tf * 60000; b.st = 'armed'; }
++    if (b.k < b.g) { b.k++; b.tg += b.tf * 60000; b.st = 'armed'; }
+-  if (S.jr.some(e => e.a === code && e.tf === S.tf && !e.r)) return false;   // one live entry per pair at a time
++  if (S.jr.some(e => e.a === code && e.tf === S.tf && !e.r && !e.sent)) return false;   // one unplaced entry per pair at a time
+@@ identifiers/labels
+-autoBet / armBet / stepBet / autoCatch / AB / ABQ / abTxt / Auto-bet / Auto catch
++autoTrade / armTrade / stepTrade / autoTradeSignal / AT / ATQ / atTxt / Auto trade / Auto trade signal
+```
+
+`AGENTS.md` / `README.txt`:
+```diff
+- Auto-bet (`S.ab`, ...) (`AB` / `ABQ`)
++ Auto trade (`S.ab`, ...) (`AT` / `ATQ`) ... gale cap saved on that entry ...
+- AUTO-BET (off by default)
++ AUTO TRADE (off by default)
+- (one live entry per pair at a time)
++ (one unplaced entry per pair at a time)
+```
+
+`manifest.json` / `README.txt` / monorepo-only `package.json`:
+```diff
+-  "version": "1.7.1",
++  "version": "1.8.0",
+-GOSHEN SIGNAL BOT - Chrome extension (v1.7.1)
++GOSHEN SIGNAL BOT - Chrome extension (v1.8.0)
+-  "version": "1.6.0",
++  "version": "1.8.0",
+```
+
+`CHANGELOG.md`: new section only; no released entries rewritten.
+
+New files: none.
+
+## [1.7.1] - 2026-12-02
+
+Applied to both `goshen-signal-bot-extension/` and `goshen-bot-monorepo/packages/extension/`.
+
+### Fixed
+- Only one bet could be armed: `armBet()` replaced an already-armed `AB` instead of queuing it. A second waiting signal (Signal tab, Add signal, or Auto catch) now goes into `ABQ`, so every pending entry gets its own order at its own entry candle.
+- All unresolved **future** journal entries are now reconciled into `AB`/`ABQ` on every tick (`armPending()`), so several waiting entries are handled even after a panel reload. Entries whose entry time has passed are marked `sent` instead of being placed late.
+- Placed entries are marked `sent` in `S.jr`, so a reload cannot place the same order twice; `logSig()` preserves that marker when it replaces an unresolved duplicate.
+
+### Code changes
+
+`panel.js`:
+```diff
+  if (i < 0) S.jr.push(e); else if (!S.jr[i].r) S.jr[i] = e;
++ if (i < 0) S.jr.push(e); else if (!S.jr[i].r) S.jr[i] = { ...e, sent: !!S.jr[i].sent };
+@@ armBet
+- if (!AB.st || AB.st === 'armed') AB = b; else ABQ.push(b);
++ if (!AB.st) AB = b; else ABQ.push(b);
++ function armPending(now) {
++   if (!S.ab || S.tf !== 1) return;
++   S.jr.forEach(e => {
++     if (e.r || e.sent || e.tf !== 1 || !e.d) return;
++     if (e.tg < now - 60000) { e.sent = true; return; }
++     ...armBet(e.a, e.d, e.tg);
++   });
++ }
+@@ stepBet
+  placeOrder(b.a, b.d, amount);
++ const je = S.jr.find(x => x.a === b.a && x.tf === b.tf && x.tg === b.tg && !x.r && !x.sent);
++ if (je) { je.sent = true; save(); }
+@@ autoBet
+  const now = srv();
++ armPending(now);
+```
+
+`manifest.json` / `README.txt` — version bump and docs:
+```diff
+-  "version": "1.7.0",
++  "version": "1.7.1",
+-GOSHEN SIGNAL BOT - Chrome extension (v1.7.0)
++GOSHEN SIGNAL BOT - Chrome extension (v1.7.1)
++ Multiple waiting journal signals are queued: each places its own order at its own entry candle, and already-placed entries are not repeated after a reload.
+```
+
+`AGENTS.md`:
+```diff
+- Auto-bet ... is a small state machine in `panel.js` (`AB`): arm at the signal's `LV.tg` ...
++ Auto-bet ... is a small state machine in `panel.js` (`AB` / `ABQ`): every unresolved future journal entry is armed into `AB` or queued in `ABQ` at its `tg` ... Entries already sent are marked `sent` so they are not placed twice.
+```
+
+## [1.7.0] - 2026-12-02
+
+Applied to both `goshen-signal-bot-extension/` and `goshen-bot-monorepo/packages/extension/`.
+
+### Added
+- **Auto catch** (`S.ac`) now also arms a real Auto-bet order when Auto-bet (`S.ab`) is enabled on a 1-minute chart. It still logs the signal to `S.jr`, does not move the chart, and keeps the one-unresolved-entry-per-pair guard. Scanner rows alone still never place orders.
+
+### Fixed
+- **Market scan now honours the Payout % setting on every round.** The scan queue is cleared at the end of a round, rows are re-filtered by the live `CAT[code].pay`, `Add signal` rejects pairs below the setting, and changing Payout immediately drops stale low-payout rows and rebuilds the pending scan.
+- Corrected the stale panel header that claimed the panel never places trades.
+
+### Docs
+- Updated `README.txt` and `AGENTS.md` for the payout filtering and Auto catch behaviour; verified both extension copies are byte-identical.
+
+### Code changes
+
+`panel.js`:
+```diff
+-/* ... It never places trades; the only outgoing message is the pair switch you ask for in the panel. */
++/* ... It sends broker orders only when Auto-bet is enabled by the user (Signal tab, Add signal, or Auto catch). */
+@@
+-function scanList() { const p = +S.pay || 0; return Object.keys(CAT).filter(c => CAT[c].pay >= p); }
++const payOk = c => !!(CAT[c] && CAT[c].pay >= (+S.pay || 0));
++function scanList() { return Object.keys(CAT).filter(payOk); }
+@@ scanStep end of round
+- SCAN.hit = true; SCAN.on = false; SCAN.i = 0; mktB = ...
++ SCAN.hit = true; SCAN.on = false; SCAN.i = 0; SCAN.q = []; mktB = ...
+@@ autoCatch
++ if (!payOk(code)) return false;
+  logSig(code, sc.v, tg);
++ if (S.ab && S.tf === 1) armBet(code, sc.v.d, tg);
+@@ mktAct
+- if (!CAT[code] || !r || !r.v || !r.v.d) return;
++ if (!payOk(code) || !r || !r.v || !r.v.d) return;
+@@ drawMkt
+- Object.entries(SCAN.res).filter(([c, r]) => CAT[c] && ...
++ Object.entries(SCAN.res).filter(([c, r]) => payOk(c) && ...
+@@ [data-k] handler
++ if (k === 'pay') {
++   if (mktSel && !payOk(mktSel)) mktSel = '';
++   Object.keys(SCAN.res).forEach(c => { if (!payOk(c)) delete SCAN.res[c]; });
++   SCAN.q = []; drawMkt();
++   if (SCAN.on && !SCAN.busy) scanStep();
++ }
+```
+
+`manifest.json` / `README.txt` — version bump and docs:
+```diff
+-  "version": "1.6.0",
++  "version": "1.7.0",
+-GOSHEN SIGNAL BOT - Chrome extension (v1.6.0)
++GOSHEN SIGNAL BOT - Chrome extension (v1.7.0)
++ Changing Payout immediately removes rows below the new setting.
++ With Auto-bet enabled on a 1-minute chart, Auto catch also arms a real order at the scheduled entry candle.
+```
+
+`AGENTS.md`:
+```diff
+- When **Auto catch** ... without moving the chart or arming auto-bet, and skips a pair that already has an unresolved `S.jr` entry.
++ When **Auto catch** ... without moving the chart, arms `AB`/`ABQ` when `S.ab && S.tf === 1`, and skips pairs below `S.pay` or with an unresolved `S.jr` entry.
+- Auto-bet ... Never auto-bet passively from scanner results (only from Signal tab `LV` or an explicit **Add signal** click).
++ Auto-bet ... may be armed only from Signal tab `LV`, an explicit **Add signal** click, or **Auto catch** (`S.ac`) when the user has also enabled Auto-bet; scanner rows never place orders by themselves.
+```
+
+### New files
+- `goshen-bot-monorepo/packages/extension/AGENTS.md` — mirrored from `goshen-signal-bot-extension/AGENTS.md` so both copies share the same invariants.
+
 ## [1.6.0] - 2026-12-01
 
 ### Changed

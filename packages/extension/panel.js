@@ -1,9 +1,14 @@
 /* Goshen Signal Bot panel: tick -> candle builder, signal engine, gale plan, verified journal.
-   It never places trades; the only outgoing message is the pair switch you ask for in the panel. */
-var S = { asset: 'auto', tf: 1, lead: 2, gale: 2, stake: 1, mult: 2.2, pay: 92, minq: 'medium', auto: true, skp: true, min: false, ab: false, ac: false, tz: 'auto', tab: 'sig', pos: null, jr: [] };
-var DB = {}, BARS = {}, AS = {}, CAT = {}, off = 0, lastMax = 0, nT = 0, act = '', LV = null, lastB = -1, dirty = {}, sh = null, evs = new Set(), t0 = Date.now(), optKey = '', selLock = 0, sawChafor = false, swDone = false;
-var AB = { a: '', tf: 0, d: 0, k: 0, tg: 0, st: '', rf: 0, msg: '' }, ABQ = [], SCAN = { on: false, q: [], i: 0, res: {}, ign: new Set(), wait: 0, round: 0, busy: false, hit: false }, tab = 'sig', tfSynced = false, mktSel = '', mktT = 0, mktTimer = null, mktNote = '', mktB = -1, jrClearedAt = 0;
+   It sends broker orders only when Auto trade is enabled by the user (Signal tab, Add signal, or Auto trade signal). */
+var S = { asset: 'auto', tf: 1, lead: 2, gale: 2, stake: 1, mult: 2.2, pay: 92, minq: 'medium', auto: true, skp: true, min: false, ab: false, ac: false, xst: true, x7: true, x20: false, sg: false, tz: 'auto', tab: 'sig', pos: null, shareP2p: false, p2pUrl: '', extId: '', jr: [] };
+var DB = {}, BARS = {}, AS = {}, CAT = {}, CATT = {}, off = 0, lastMax = 0, nT = 0, act = '', LV = null, lastB = -1, dirty = {}, sh = null, evs = new Set(), t0 = Date.now(), optKey = '', selLock = 0, sawChafor = false, swDone = false;
+var AT = { a: '', tf: 0, d: 0, k: 0, tg: 0, st: '', rf: 0, msg: '' }, ATQ = [], SCAN = { on: false, q: [], i: 0, res: {}, ign: new Set(), wait: 0, round: 0, busy: false, hit: false }, tab = 'sig', tfSynced = false, mktSel = '', mktT = 0, mktTimer = null, mktNote = '', mktB = -1, jrClearedAt = 0;
 var tzOffMin = null, tzIana = '', lastTzCheck = 0, histReq = {};
+var DBV = {}, BV = {}, CC = {}, rescanT = 0, tzTries = 0;          // candle-cache versions, debounced rescan timer, timezone-probe counter
+/* ---- Open Feed (peer-assisted sharing) ---- */
+var P2POUT = [], p2pBusy = false, p2pOutAt = 0, p2pInAt = 0, p2pBarAt = 0, p2pBarIdx = 0, p2pPulling = false;
+var p2pSinceBy = {}, p2pIn = 0, p2pPeers = 0, p2pSent = 0, p2pBarsSent = 0, p2pNote = '', p2pCatAt = 0, p2pCatN = 0;
+function rescanSoon(ms = 80) { if (rescanT) return; rescanT = setTimeout(() => { rescanT = 0; scan(); }, ms); }   // ONE rescan, however many ticks arrive
 const srv = () => Date.now() + off, cur = () => S.asset === 'auto' ? act : S.asset;
 const histOff = () => Math.max(9000, (+S.tf || 1) * 60 * 120);
 function ianaOffsetMin(zone, ms = Date.now()) {
@@ -45,7 +50,7 @@ function applyTzHint(h, fromDom) {
   }
   return ch;
 }
-function detectBrokerTz() {
+function detectBrokerTz(deep = true) {
   let ch = false, best = null, bestScore = -1;
   const check = els => {
     for (const el of els) {
@@ -62,7 +67,7 @@ function detectBrokerTz() {
   };
   try {
     check(document.querySelectorAll('[class*="time"],[class*="clock"],[class*="utc"],[class*="zone"],footer,[class*="footer"],[class*="bottom"],[class*="header"]'));
-    if (bestScore < 6) check(document.querySelectorAll('div,span,p,a,button,time'));
+    if (bestScore < 6 && deep) check(document.querySelectorAll('div,span,p,a,button,time'));   // the page-wide search is the expensive one
     if (best) ch = applyTzHint(best, true) || ch;
     if (tzOffMin === null) {
       for (let i = 0; i < localStorage.length; i++) {
@@ -98,16 +103,112 @@ const save = () => { try { chrome.storage.local.set({ gsb: S }); } catch (e) { }
 const load = () => new Promise(r => { try { chrome.storage.local.get('gsb', o => { Object.assign(S, (o && o.gsb) || {}); r(); }); } catch (e) { r(); } });
 const beep = () => { try { const a = new AudioContext(), o = a.createOscillator(); o.connect(a.destination); o.frequency.value = 880; o.start(); o.stop(a.currentTime + .15); } catch (e) { } };
 
+/* ---------- Open Feed: peer-assisted sharing (opt-in, off by default) ---------- */
+function brokerId() {
+  try {
+    const h = (location.hostname || '').toLowerCase();
+    if (h.indexOf('pocketoption') >= 0) return 'pocketoption';
+    if (h.indexOf('po.market') >= 0) return 'po.market';
+    if (h.indexOf('po.trade') >= 0) return 'po.trade';
+    if (h.indexOf('po.cash') >= 0) return 'po.cash';
+    return h.replace(/^www\./, '') || 'unknown';
+  } catch (e) { return 'unknown'; }
+}
+const p2pBase = () => ((S.p2pUrl || 'http://localhost:3001') + '').trim().replace(/\/+$/, '');
+function p2pFetchJson(url, opts) {                              // relay via the background worker so page CSP cannot block it
+  return new Promise(resolve => {
+    try {
+      if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+        chrome.runtime.sendMessage({ gsbP2pFetch: 1, url: url, opts: opts || null }, resp => {
+          if (chrome.runtime.lastError || !resp) return resolve(null);
+          try { resolve(JSON.parse(resp.body)); } catch (e) { resolve(null); }
+        });
+        return;
+      }
+    } catch (e) { }
+    fetch(url, opts).then(r => r.json().catch(() => null)).catch(() => null).then(resolve);
+  });
+}
+function p2pPost(path, body) {
+  return p2pFetchJson(p2pBase() + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
+function p2pEnsureId() {
+  if (!S.extId) { S.extId = 'gsb-' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36); save(); }
+}
+function p2pFlushTicks() {                                      // push our own broker ticks to the relay in short batches
+  if (!S.shareP2p || !S.extId || !P2POUT.length || p2pBusy) return;
+  const now = Date.now(); if (now - p2pOutAt < 1500) return; p2pOutAt = now;
+  const batch = P2POUT.splice(0, 500); p2pBusy = true;
+  p2pPost('/api/p2p/ticks', { broker: brokerId(), extId: S.extId, ticks: batch })
+    .then(r => { if (r && typeof r.accepted === 'number') p2pSent += r.accepted; else if (r && r.error) p2pNote = 'relay: ' + r.error; })
+    .then(() => { p2pBusy = false; p2pDraw(); }, () => { p2pBusy = false; });
+}
+function p2pShareBars() {                                       // share OHLC history (the market-scan data) in rotating windows
+  if (!S.shareP2p || !S.extId) return;
+  const now = Date.now(); if (now - p2pBarAt < 15000) return; p2pBarAt = now;
+  const codes = Object.keys(BARS); if (!codes.length) return;
+  const bars = [], per = 120, symbolsPer = 20;
+  for (let n = 0; n < Math.min(symbolsPer, codes.length) && bars.length < 2400; n++) {
+    const code = codes[(p2pBarIdx + n) % codes.length], B = BARS[code];
+    if (!B || !B.m.size) continue;
+    [...B.m.keys()].sort((x, y) => x - y).slice(-per).forEach(sec => {
+      const b = B.m.get(sec);
+      bars.push({ symbol: code, period: B.p, t: sec, o: b[0], h: b[1], l: b[2], c: b[3], v: 0 });
+    });
+  }
+  p2pBarIdx = (p2pBarIdx + symbolsPer) % Math.max(1, codes.length);
+  if (bars.length) p2pPost('/api/p2p/bars', { broker: brokerId(), extId: S.extId, bars })
+    .then(r => { if (r && typeof r.accepted === 'number') p2pBarsSent += r.accepted; });
+}
+function p2pShareCatalog() {                                    // share the broker asset list (names + payouts) so clients can build the pair picker
+  if (!S.shareP2p || !S.extId) return;
+  const now = Date.now(); if (now - p2pCatAt < 60000) return; p2pCatAt = now;
+  const assets = Object.keys(CATT).map(c => ({ symbol: c, label: CATT[c].label, pay: CATT[c].pay, type: CATT[c].type, otc: CATT[c].otc }));
+  if (!assets.length) return;
+  p2pPost('/api/p2p/catalog', { broker: brokerId(), extId: S.extId, assets })
+    .then(r => { if (r && typeof r.total === 'number') p2pCatN = r.total; }).catch(() => { });
+}
+function p2pPull() {                                            // receive peer ticks for the current pair and feed the pipeline
+  if (!S.shareP2p || !S.extId || p2pPulling) return;
+  const a = cur(); if (!a) return;
+  const now = Date.now(); if (now - p2pInAt < 3000) return; p2pInAt = now;
+  p2pPulling = true;
+  const since = p2pSinceBy[a] || 0;
+  const url = p2pBase() + '/api/p2p/feed?broker=' + encodeURIComponent(brokerId())
+    + '&symbol=' + encodeURIComponent(a) + '&since=' + since
+    + '&excludeExtId=' + encodeURIComponent(S.extId) + '&limit=200';
+  p2pFetchJson(url).then(d => {
+    p2pPulling = false;
+    if (!d || !Array.isArray(d.ticks)) return;
+    p2pPeers = d.contributors || 0;
+    d.ticks.forEach(t => { if (t.ts > (p2pSinceBy[a] || 0)) p2pSinceBy[a] = t.ts; tick(t.symbol, t.ts, t.price, 'p2p'); });
+    p2pDraw();
+  }).catch(() => { p2pPulling = false; });
+}
+function p2pDraw() {
+  const el = sh && sh.querySelector('#p2pw'); if (!el) return;
+  if (!S.shareP2p) { el.textContent = 'Open Feed off: nothing leaves this device.'; return; }
+  el.textContent = `Open Feed on · ${p2pSent} ticks + ${p2pBarsSent} bars shared · ${p2pPeers} peer(s) · ${p2pIn} shared ticks received` + (p2pNote ? ' · ' + p2pNote : '');
+}
+function p2pTick() { if (!S.shareP2p) return; p2pFlushTicks(); p2pShareBars(); p2pShareCatalog(); p2pPull(); }
+
 /* ---------- broker data in ---------- */
-function tick(a, ts, p) {
+function tick(a, ts, p, src) {
   if (!(p > 0) || a.length > 30) return;
   if (ts < 1e11) ts *= 1000;
   if (ts < 1.4e12 || ts > 2.6e12) return;
-  (DB[a] = DB[a] || []).push([ts, p]); dirty[a] = 1; nT++;
+  if (src === 'p2p') {                                         // peer tick: prefer our own broker feed on conflict
+    const t = DB[a], last = t && t.length ? t[t.length - 1] : null;
+    if (last && Math.abs(last[0] - ts) <= 2000 && Math.abs(last[1] - p) / last[1] > 0.005) return;
+    p2pIn++;
+  } else if (S.shareP2p && S.extId && P2POUT.length < 500) {    // share our own broker tick with peers
+    P2POUT.push({ symbol: a, ts: Math.floor(ts / 1000), price: p });
+  }
+  (DB[a] = DB[a] || []).push([ts, p]); dirty[a] = 1; nT++; DBV[a] = (DBV[a] || 0) + 1;
   if (!act || a === S.asset) act = a;                         // follow the pair we switched to
   if (ts > (AS[a] || 0)) AS[a] = ts;
-  if (ts > lastMax) { lastMax = ts; off = ts - Date.now(); }   // follow the broker's clock
-  if (LV && LV.mk && LV.mk.startsWith('No live ticks') && LV.a === a) { lastB = -1; setTimeout(scan, 50); }
+  if (src !== 'p2p' && ts > lastMax) { lastMax = ts; off = ts - Date.now(); }   // follow the broker's clock (peers share it)
+  if (LV && LV.mk && LV.mk.startsWith('No live ticks') && LV.a === a) { lastB = -1; rescanSoon(); }
 }
 function walk(j, d = 0) {
   if (d > 4 || j == null) return;
@@ -129,9 +230,10 @@ function walk(j, d = 0) {
       if (!p) { let mn = Infinity; for (let i = 1; i < ds.length; i++) { const dd = ds[i].time - ds[i - 1].time; if (dd > 0 && dd < mn) mn = dd; } p = isFinite(mn) ? mn : (BARS[a] ? BARS[a].p : 60); }
       let B = BARS[a]; if (!B || B.p !== p) B = BARS[a] = { p, m: new Map() };
       ds.forEach(b => { if (b && typeof b.time === 'number' && typeof b.open === 'number') B.m.set(b.time, [b.open, b.high, b.low, b.close]); });
+      BV[a] = (BV[a] || 0) + 1;
       if (B.m.size > 20000) { const ks = [...B.m.keys()].sort((x, y) => x - y); ks.slice(0, ks.length - 20000).forEach(k => B.m.delete(k)); }
       if (!act || a === S.asset) act = a;
-      if (a === cur() && (!LV || LV.wait !== undefined)) setTimeout(scan, 50);
+      if (a === cur() && (!LV || LV.wait !== undefined)) rescanSoon();
     }
     Object.values(j).forEach(x => walk(x, d + 1));
   }
@@ -139,9 +241,15 @@ function walk(j, d = 0) {
 function catalog(j) {                                            // updateAssets: [id, code, label, type, ..., payout, ..., otc, ..., enabled, ...]
   const r0 = Array.isArray(j) && j[0];
   if (!Array.isArray(r0) || typeof r0[1] !== 'string' || typeof r0[14] !== 'boolean') return false;
-  const m = {}; j.forEach(r => { if (Array.isArray(r) && typeof r[1] === 'string' && r[9] === 1 && r[14]) m[r[1]] = { label: r[2] || r[1], pay: typeof r[5] === 'number' ? r[5] : 0 }; });
+  const m = {}, t = {};
+  j.forEach(r => {
+    if (!Array.isArray(r) || typeof r[1] !== 'string' || !r[14]) return;
+    const label = r[2] || r[1], pay = typeof r[5] === 'number' ? r[5] : 0, type = typeof r[3] === 'number' ? r[3] : 0, otc = r[9] === 1 ? 1 : 0;
+    t[r[1]] = { label, pay, type, otc };
+    if (otc) m[r[1]] = { label, pay };                            // the pair dropdown lists OTC assets
+  });
   if (Object.keys(m).length < 5) return false;
-  CAT = m; return true;
+  CAT = m; CATT = t; return true;
 }
 addEventListener('message', e => { const m = e.data; if (!m || m.gsb !== 1) return; if (m.ev) evs.add(m.ev); if (!catalog(m.j)) walk(m.j); });
 function tickCandles(a, tfm) {
@@ -167,34 +275,53 @@ function barCandles(a, tfm) {
   return out;
 }
 function candles(a, tfm) {
+  const key = a + '|' + tfm, vk = (DBV[a] || 0) + '|' + (BV[a] || 0), hit = CC[key];
+  if (hit && hit.vk === vk) return hit.out;                      // nothing new for this pair: reuse (callers never mutate it)
   const bt = tickCandles(a, tfm), bb = barCandles(a, tfm);       // ticks win on overlap: they carry the live/open candles
-  if (!bb.length) return bt;
-  if (!bt.length) return bb;
-  const m = new Map(); bb.forEach(c => m.set(c.t, c)); bt.forEach(c => m.set(c.t, c));
-  return [...m.values()].sort((x, y) => x.t - y.t);
+  let out;
+  if (!bb.length) out = bt;
+  else if (!bt.length) out = bb;
+  else { const m = new Map(); bb.forEach(c => m.set(c.t, c)); bt.forEach(c => m.set(c.t, c)); out = [...m.values()].sort((x, y) => x.t - y.t); }
+  CC[key] = { vk, out };
+  return out;
 }
 const closed = (a, tfm) => candles(a, tfm).filter(x => x.t + tfm * 60000 <= srv());
 
 /* ---------- journal: judged with the broker's own prices ---------- */
 function logSig(a, v, tg) {
-  const e = { a, tf: S.tf, d: v.d, tg, r: '', g: S.gale, st: S.stake, mu: S.mult, py: S.pay, q: v.q, lg: Date.now() };
+  const e = { a, tf: S.tf, d: v.d, tg, r: '', g: S.gale, st: S.stake, mu: S.mult, py: S.pay, q: v.q, lg: Date.now(), sm: S.sg ? 1 : 0, pk: 0 };
   const i = S.jr.findIndex(x => x.a === a && x.tf === S.tf && x.tg === tg);
-  if (i < 0) S.jr.push(e); else if (!S.jr[i].r) S.jr[i] = e;
+  if (i < 0) S.jr.push(e); else if (!S.jr[i].r) S.jr[i] = { ...e, sent: !!S.jr[i].sent };
   S.jr = S.jr.slice(-100); save();
+}
+function galeDecision(cs, dir, firstTs, ts) {                    // smart gale: cs = closed candles, firstTs = first entry candle, ts = the gale candle
+  let i = cs.findIndex(x => x.t >= ts); if (i < 0) i = cs.length;
+  let i0 = cs.findIndex(x => x.t >= firstTs); if (i0 < 0) i0 = cs.length;
+  const pre = cs.slice(Math.max(0, i - 200), i);
+  if (pre.length < 60) return { act: 'same', d: dir, conf: 0 };
+  return smartGale(pre, dir, cs.slice(Math.max(0, i0 - 200), i0));
 }
 function resolveAll() {
   let ch = 0; const memo = {}, now = srv();
   S.jr.forEach(e => {
     if (e.r) return;
     const st = e.tf * 60000, key = e.a + '|' + e.tf;
-    const by = memo[key] || (memo[key] = Object.fromEntries(closed(e.a, e.tf).map(x => [x.t, x])));
-    let ts = e.tg, lost = 0; const ev = [];
+    const cs = memo[key] || (memo[key] = closed(e.a, e.tf)), by = memo[key + 'm'] || (memo[key + 'm'] = Object.fromEntries(cs.map(x => [x.t, x])));
+    let ts = e.tg, lost = 0, dir = e.d, first = 0; const ev = [];
     for (let k = 0; k <= e.g; k++) {
+      if (k > 0) {                                                // the gale: same direction, or (smart gale) re-check the trend first
+        const dec = e.sm ? galeDecision(cs, dir, first, ts) : { act: 'same', d: dir, conf: 0 };
+        e.nx = { k, ts, act: dec.act, d: dec.d, s: +(e.st * Math.pow(e.mu, k)).toFixed(2), conf: dec.conf || 0 };
+        if (dec.act === 'skip') { ev.push({ ts, skip: 1 }); e.ev = ev; e.r = 'L'; e.sk = 1; e.pl = -+lost.toFixed(2); ch = 1; return; }   // a skipped gale still loses the stake already placed: mark it lost
+        dir = dec.d;
+        if (e.miss != null && k >= e.miss) { e.ev = ev; e.r = 'L'; e.pl = -+lost.toFixed(2); ch = 1; return; }   // this gale was never placed (window missed): close on the placed stakes only
+      }
       let n = by[ts];
       while (n && n.c === n.o) { ts += st; n = by[ts]; }          // flat candle = refund, try the next one
-      if (!n) { if (now > e.tg + (e.g + 8) * st) { e.r = '?'; e.pl = 0; ch = 1; } return; }
-      const s = e.st * Math.pow(e.mu, k); ev.push({ ts, o: n.o, c: n.c });
-      if (e.d * (n.c - n.o) > 0) { e.r = k ? 'G' + k : 'W'; e.pl = +(s * e.py / 100 - lost).toFixed(2); e.ev = ev; ch = 1; return; }
+      if (!n) { if (k > 0 && e.nx) e.nx.ts = ts; if (now > e.tg + (e.g + 8) * st) { e.r = '?'; e.pl = 0; ch = 1; } return; }
+      if (k === 0) first = ts;
+      const s = e.st * Math.pow(e.mu, k); ev.push({ ts, o: n.o, c: n.c, d: dir, k });
+      if (dir * (n.c - n.o) > 0) { e.r = k ? 'G' + k : 'W'; e.pl = +(s * e.py / 100 - lost).toFixed(2); e.ev = ev; ch = 1; return; }
       lost += s; ts += st;
     }
     e.r = 'L'; e.pl = -+lost.toFixed(2); e.ev = ev; ch = 1;
@@ -203,19 +330,31 @@ function resolveAll() {
 }
 function jrRow(e) {
   const c = e.r === 'L' ? 'dn' : e.r === 'W' ? 'up' : e.r && e.r !== '?' ? 'am' : '';
-  const ev = (e.ev || []).map((x, k) => { const w = e.d * (x.c - x.o) > 0; return `<div class=${w ? 'up' : 'dn'}>${fm(x.ts)} · ${k ? 'G' + k : 'Entry'} · ${x.o} → ${x.c} ${x.c > x.o ? '▲' : '▼'} ${w ? '✓' : '✗'}</div>`; }).join('');
-  return `<details><summary class=${c}>${fm(e.tg)} · ${e.a} · ${e.d > 0 ? 'BUY' : 'SELL'} · ${e.r || '…'}${e.pl != null && e.r ? ' ' + (e.pl > 0 ? '+' : '') + e.pl : ''}</summary><div class=ev>${ev || 'waiting for the entry candle to close'}</div></details>`;
+  const ev = (e.ev || []).map((x, k) => {
+    if (x.skip) return `<div class=am>${fm(x.ts)} · G${k} · 🛡 skipped by smart gale (insurance)</div>`;
+    const dd = x.d || e.d, w = dd * (x.c - x.o) > 0, fl = k && dd !== e.d ? ' ↻ ' + (dd > 0 ? 'BUY' : 'SELL') : '';
+    return `<div class=${w ? 'up' : 'dn'}>${fm(x.ts)} · ${k ? 'G' + k : 'Entry'}${fl} · ${x.o} → ${x.c} ${x.c > x.o ? '▲' : '▼'} ${w ? '✓' : '✗'}</div>`;
+  }).join('');
+  return `<details><summary class=${c}>${fm(e.tg)} · ${e.a} · ${e.d > 0 ? 'BUY' : 'SELL'} · ${e.r || '…'}${e.pl != null && e.r ? ' ' + (e.pl > 0 ? '+' : '') + e.pl : ''}${e.miss != null ? ' · G' + e.miss + ' not placed (window missed)' : ''}</summary><div class=ev>${ev || 'waiting for the entry candle to close'}</div></details>`;
 }
 function dayKey(ms) {                                            // group saved journal by the broker account date
   const d = new Date(ms + tzMin(ms) * 60000);
   return d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0') + '-' + String(d.getUTCDate()).padStart(2, '0');
+}
+function dayStats(entries) {
+  const R = entries.filter(e => e.r && e.r !== '?');
+  if (!R.length) return '';
+  const n = k => R.filter(e => e.r === k).length;
+  const pl = R.reduce((a, e) => a + (e.pl || 0), 0);
+  const ng = R.reduce((a, e) => a + (e.r === 'W' ? e.st * e.py / 100 : -e.st), 0);
+  return `<div class=jbstat>W ${n('W')} · G1 ${n('G1')} · G2 ${n('G2')} · L ${n('L')}<br>Net with gale <b class=${pl >= 0 ? 'up' : 'dn'}>${sg(pl)}</b> · without gale <b class=${ng >= 0 ? 'up' : 'dn'}>${sg(ng)}</b></div>`;
 }
 function drawJBook() {
   const box = $('#jbl'); if (!box) return;
   const day = $('#jbd') ? $('#jbd').value : '', groups = {};
   S.jr.forEach(e => { const k = dayKey(e.tg); if (day && k !== day) return; (groups[k] = groups[k] || []).push(e); });
   const keys = Object.keys(groups).sort().reverse();
-  box.innerHTML = keys.length ? keys.map(k => `<div class=jbday><div class=jbhead>${k} · ${groups[k].length} signal${groups[k].length === 1 ? '' : 's'}</div>` + groups[k].sort((a, b) => b.tg - a.tg).map(jrRow).join('') + '</div>').join('') : '<div class=m>No saved journal entries for this date.</div>';
+  box.innerHTML = keys.length ? keys.map(k => `<div class=jbday><div class=jbhead>${k} · ${groups[k].length} signal${groups[k].length === 1 ? '' : 's'}</div>` + groups[k].sort((a, b) => b.tg - a.tg).map(jrRow).join('') + dayStats(groups[k]) + '</div>').join('') : '<div class=m>No saved journal entries for this date.</div>';
 }
 
 /* ---------- scan ---------- */
@@ -240,6 +379,15 @@ function reqHist(code, force = false) {
   try { window.postMessage({ gsbCmd: 'hist', code, time, offset: histOff(), index: nowMs }, '*'); } catch (e) { }
   return true;
 }
+function signalBlocked(a, tf, tg, now) {                           // one gale rule for Signal scan and Market signals
+  if (!S.skp) return false;
+  const st = tf * 60000;
+  if (S.jr.some(e => !e.r && e.a === a && e.tf === tf && e.tg !== tg
+    && tg < e.tg + (e.g + 1) * st && e.tg < tg + (S.gale + 1) * st
+    && now < e.tg + (e.g + 3) * st)) return true;
+  if (AT.st && AT.a === a && AT.tf === tf && AT.tg !== tg && now < AT.tg + (AT.g + 3) * st) return true;
+  return ATQ.some(b => b.a === a && b.tf === tf && b.tg !== tg && now < b.tg + (b.g + 3) * st);
+}
 function scan() {
   const a = cur(), st = S.tf * 60000, now = srv();
   lastB = Math.floor(now / st);
@@ -251,34 +399,37 @@ function scan() {
   const v = verdict(analyze(c)), last = c[c.length - 1];
   let tg = last.t + S.lead * st; while (tg < now + 20000) tg += st;   // entry always ahead, at least 20 s to prepare
   const stale = now - (AS[a] || 0) > 20000;
-  const bz = S.skp && v.d && S.jr.some(e => !e.r && e.a === a && e.tf === S.tf && e.tg !== tg && tg < e.tg + (e.g + 1) * st && e.tg < tg + (S.gale + 1) * st && now < e.tg + (e.g + 3) * st);
+  const bz = signalBlocked(a, S.tf, tg, now);
   LV = { a, v, tg, hz: Math.round((tg - last.t) / st), at: now, mk: stale ? 'No live ticks from the broker (market closed or feed paused). Signal not valid.' : bz ? 'A previous signal is still running (gale cycle): this one is skipped.' : '' };
   if (v.d && !LV.mk) { logSig(a, v, tg); if (S.auto) beep(); }
   draw();
 }
 function bt() {
-  const a = cur(), c = a ? closed(a, S.tf) : [], py = S.pay / 100;
+  const a = cur(), c = a ? closed(a, S.tf).slice(-800) : [], py = S.pay / 100;      // the last 800 candles keep the page responsive
   if (c.length < 90) return 'Not enough candles yet (' + c.length + '/90). Keep the page open to collect more.';
-  const run = lead => {
-    let n = 0, e0 = 0, wg = 0, L = 0, net = 0;
+  const vc = [], vd = i => vc[i] || (vc[i] = verdict(analyze(c.slice(Math.max(0, i - 199), i + 1))));   // each candle is analysed once, shared by every line
+  const run = ([lead, sm]) => {
+    let n = 0, e0 = 0, wg = 0, L = 0, net = 0, sk = 0;
     for (let i = 60; i < c.length - lead; i++) {
-      const v = verdict(analyze(c.slice(Math.max(0, i - 199), i + 1))); if (!v.d) continue;
-      let j = i + lead, lost = 0, res = null, used = i;
+      const v = vd(i); if (!v.d) continue;
+      let j = i + lead, lost = 0, res = null, used = i, dir = v.d, j0 = 0;
       for (let k = 0; k <= S.gale; k++) {
+        if (k > 0 && sm) { const dc = smartGale(c.slice(Math.max(0, j - 200), j), dir, c.slice(Math.max(0, j0 - 200), j0)); if (dc.act === 'skip') { res = 's'; break; } dir = dc.d; }
         while (j < c.length && c[j].c === c[j].o) j++;
         if (j >= c.length) { res = 'x'; break; }
-        used = j; const s = S.stake * Math.pow(S.mult, k);
-        if (v.d * (c[j].c - c[j].o) > 0) { res = k; net += s * py - lost; break; }
+        used = j; if (k === 0) j0 = j; const s = S.stake * Math.pow(S.mult, k);
+        if (dir * (c[j].c - c[j].o) > 0) { res = k; net += s * py - lost; break; }
         lost += s; j++;
       }
       if (res === 'x') break;
-      n++; if (res === null) { L++; net -= lost; } else if (res === 0) e0++; else wg++;
+      n++; if (res === 's') { sk++; net -= lost; } else if (res === null) { L++; net -= lost; } else if (res === 0) e0++; else wg++;
       i = used;
     }
-    const nm = ['', 'Next candle', '2nd next candle', '3rd next candle'][lead];
-    return n ? `<b>${nm}</b>: ${n} signals · 1st ${e0} · gale ${wg} · L ${L} · entry wins ${(e0 / n * 100).toFixed(1)}% · net ${sg(net)}` : `${nm}: no signals`;
+    const nm = ['', 'Next candle', '2nd next candle', '3rd next candle'][lead], tag = sm ? 'Smart gale ON' : 'Smart gale OFF';
+    return n ? `<b>${nm}</b> [${tag}]: ${n} signals · 1st ${e0} · gale ${wg} · S ${sk} · L ${L} · entry wins ${(e0 / n * 100).toFixed(1)}% · net ${sg(net)}` : `${nm} [${tag}]: no signals`;
   };
-  return [...new Set([1, S.lead])].map(run).join('<br>') + `<br>Break-even entry win rate ${be()}% · ${c.length} candles`;
+  const lines = [...new Set([1, S.lead])].map(l => [l, !!S.sg]).concat([[S.lead, !S.sg]]);   // + the opposite smart-gale setting, to compare
+  return lines.map(run).join('<br>') + `<br>Break-even entry win rate ${be()}% · ${c.length} candles`;
 }
 
 /* ---------- panel ---------- */
@@ -326,7 +477,19 @@ function draw() {
     (one ? '<br><b class=dn>Warning: your recent signals all point the same way. The result mostly reflects the trend, not skill.</b>' : '');
   const vis = S.jr.filter(e => !jrClearedAt || (e.lg || 0) > jrClearedAt);
   $('#jl').innerHTML = vis.slice(-8).reverse().map(jrRow).join('') || '<div class=m>No signals on screen.</div>';
+  drawJBook(); drawGD();
   chart(cur() ? closed(cur(), S.tf) : []);
+}
+function drawGD() {                                              // the gale call for the newest losing entry (smart gale or plain)
+  if (!sh) return;
+  const now = srv(); let b = null;
+  S.jr.forEach(e => { if (e.nx && now < e.nx.ts + e.tf * 60000 && (!b || e.nx.ts > b.nx.ts)) b = e; });
+  const card = $('#gdc'); if (!card) return;
+  card.hidden = !b; if (!b) return;
+  const x = b.nx, label = (CAT[b.a] && CAT[b.a].label) || b.a;
+  const msg = !b.sm ? 'Gale in the same direction (smart gale is off).' : x.act === 'skip' ? 'Trend unclear: skip this gale (insurance). Do not double the stake.' : x.act === 'flip' ? 'Trend changed: rollover, gale in the opposite direction.' : 'Trend confirmed: gale in the same direction.';
+  $('#gdv').innerHTML = x.act === 'skip' ? `<b class=am>G${x.k} · 🛡 NO TRADE</b><br><small>${label} · ${msg}</small>` :
+    `<b class=${x.d > 0 ? 'up' : 'dn'}>G${x.k} · ${x.d > 0 ? 'BUY' : 'SELL'} · ${x.s.toFixed(2)} · ${fm(x.ts)}</b><br><small>${label} · ${msg}${b.sm ? ' · ' + x.conf + '/100' : ''}</small>`;
 }
 function sigText(code, v, tg) {                                  // plain-text signal, used by the Signal and Market copy buttons
   const label = (((CAT[code] && CAT[code].label) || code) + '').replace(/\//g, '');
@@ -406,7 +569,8 @@ function updateTzOpt() {
 }
 function ui() {
   const s = srv(), st = S.tf * 60000, a = cur(), hasBar = !!BARS[a] && BARS[a].m.size > 0, live = nT || hasBar;
-  if (Date.now() - lastTzCheck > 3000) { lastTzCheck = Date.now(); if (detectBrokerTz()) { updateTzOpt(); draw(); } }
+  const tzEvery = tzOffMin !== null ? 60000 : tzTries < 6 ? 3000 : 30000;           // probe the page less and less often
+  if (Date.now() - lastTzCheck > tzEvery) { lastTzCheck = Date.now(); tzTries++; if (detectBrokerTz(tzTries <= 3 || tzTries % 10 === 0)) { updateTzOpt(); draw(); } }
   $('#st').textContent = live ? '● ' + (a || '…') : '● no data';
   $('#st').className = 'b' + (live ? '' : ' w');
   if (!live && Date.now() - t0 > 12000) $('#nt').textContent = 'No broker data seen yet. Reload this tab once (the extension must load before the page). Events seen: ' + ([...evs].slice(0, 6).join(', ') || 'none');
@@ -422,6 +586,7 @@ function ui() {
   $('#lb').textContent = lab; $('#lb').className = cls;
   const cdb = $('#cdb'); if (cdb) cdb.style.width = Math.min(100, Math.max(0, 100 - left / tot * 100)) + '%';
   const clk = $('#clk'); if (clk) clk.textContent = fm(s) + ' · ' + fmtOff(tzMin(s));
+  drawGD();
   const tfs = $('#tfs'); if (tfs) tfs.querySelectorAll('button').forEach(b => b.classList.toggle('on', +b.dataset.tf === S.tf));
   const payMin = +S.pay || 0;
   let codes = Object.keys(CAT).filter(c => CAT[c].pay >= payMin);
@@ -444,13 +609,14 @@ function ui() {
   else if (S.jr.some(e => !e.r) && s % st >= 1500 && s % st < 2500) { resolveAll(); draw(); }
   if (SCAN.hit && !SCAN.on && !SCAN.busy) {
     const mb = Math.floor(s / st);
-    if (mb !== mktB && s % st >= 1500) { mktB = mb; mktNote = ''; SCAN.on = true; SCAN.hit = false; SCAN.i = 0; SCAN.round++; drawMkt(); scanStep(); }
+    if (mb !== mktB && s % st >= 1500) { mktB = mb; mktNote = ''; SCAN.res = {}; SCAN.on = true; SCAN.hit = false; SCAN.i = 0; SCAN.round++; drawMkt(); scanStep(); }   // drop last round's stale signals
   }
   if (!tfSynced && document.querySelector('.items__link--chart-type')) { tfSynced = true; chartTf(S.tf); }
-  autoBet();
+  p2pTick();
+  autoTrade();
   const w = $('#abw');
   if (w) {
-    w.textContent = !S.ab ? '' : (AB.msg ? 'Auto-bet: ' + AB.msg : (accDemo() ? 'Auto-bet armed (demo account).' : 'Auto-bet armed — LIVE account, real money!'));
+    w.textContent = !S.ab ? '' : (AT.msg ? 'Auto trade: ' + AT.msg : (accDemo() ? 'Auto trade armed (demo account).' : 'Auto trade armed — LIVE account, real money!'));
     w.className = !accDemo() ? 'dn' : 'm';
   }
 }
@@ -519,42 +685,74 @@ function accDemo() { try { const t = (document.querySelector('.right-block__item
 function placeOrder(asset, dir, amount) {
   try { window.postMessage({ gsbCmd: 'order', code: asset, amount: +amount.toFixed(2), action: dir > 0 ? 'call' : 'put', isDemo: accDemo(), id: Date.now() % 100000000 }, '*'); } catch (e) { }
 }
-function cycleDone() { AB = ABQ.length ? ABQ.shift() : { a: '', tf: 0, d: 0, k: 0, tg: 0, st: '', rf: 0, msg: '' }; }
-function armBet(a, d, tg) {
+function cycleDone() { AT = ATQ.length ? ATQ.shift() : { a: '', tf: 0, d: 0, k: 0, tg: 0, st: '', rf: 0, msg: '' }; }
+function armTrade(a, d, tg, g = S.gale, stake = S.stake, mult = S.mult, sm = S.sg ? 1 : 0) {
   if (!a || !d || S.tf !== 1) return;
-  if ((AB.st && AB.a === a && AB.tf === 1 && AB.tg === tg) || ABQ.some(b => b.a === a && b.tf === 1 && b.tg === tg)) return;
-  const b = { a, tf: 1, d, k: 0, tg, st: 'armed', rf: 0, msg: `Armed ${d > 0 ? 'CALL' : 'PUT'} ${a} @ ${fm(tg)}` };
-  if (!AB.st || AB.st === 'armed') AB = b; else ABQ.push(b);
+  if ((AT.st && AT.a === a && AT.tf === 1 && AT.tg === tg) || ATQ.some(b => b.a === a && b.tf === 1 && b.tg === tg)) return;
+  const b = { a, tf: 1, d, k: 0, g: Math.max(0, Number(g) || 0), stake: Number(stake) || S.stake, mult: Number(mult) || S.mult, sm: sm ? 1 : 0, tg0: tg, tg, st: 'armed', rf: 0, msg: `Armed ${d > 0 ? 'CALL' : 'PUT'} ${a} @ ${fm(tg)}` };
+  if (!AT.st) AT = b; else ATQ.push(b);
 }
-function stepBet(b, now, primary) {
+function armPending(now) {
+  if (!S.ab || S.tf !== 1) return;
+  let changed = false;
+  S.jr.forEach(e => {
+    if (e.r || e.sent || e.tf !== 1 || !e.d) return;
+    if (e.tg < now - 60000) { e.sent = true; changed = true; return; }
+    if ((AT.st && AT.a === e.a && AT.tf === 1 && AT.tg === e.tg) || ATQ.some(b => b.a === e.a && b.tf === 1 && b.tg === e.tg)) return;
+    armTrade(e.a, e.d, e.tg, e.g, e.st, e.mu, e.sm);
+  });
+  if (changed) save();
+}
+function stepTrade(b, now, primary) {
   if (b.st === 'armed') {
-    if (now >= b.tg && now < b.tg + 2500) {
-      const amount = S.stake * Math.pow(S.mult, b.k);
+    const win = b.k > 0 ? 10000 : 2500;                           // a gale follows a loss, so it may be a few seconds late; the entry may not
+    if (now >= b.tg && now < b.tg + win) {
+      const amount = b.stake * Math.pow(b.mult, b.k);
       placeOrder(b.a, b.d, amount);
+      const je = S.jr.find(x => x.a === b.a && x.tf === b.tf && x.tg === b.tg0 && !x.r);
+      if (je) { je.sent = true; je.pk = b.k; save(); }
       b.st = 'placed'; b.msg = `${b.d > 0 ? 'CALL' : 'PUT'} ${amount.toFixed(2)} @ ${fm(b.tg)}${b.k ? ' · gale ' + b.k : ''}`;
-    } else if (now > b.tg + 15000) {
-      if (primary) cycleDone(); else b.done = true;
+    } else if (now > b.tg + win + 5000) {
+      const je = S.jr.find(x => x.a === b.a && x.tf === b.tf && x.tg === b.tg0 && !x.r);
+      if (je && b.k > 0) { je.miss = b.k; save(); }                 // a gale that was never placed: record why the journal has no order for it
+      if (primary) { cycleDone(); AT.msg = 'missed the entry/gale window'; } else b.done = true;
     }
     return;
   }
   if (b.st === 'placed') {
-    const c = closed(b.a, b.tf).find(x => x.t === b.tg);
+    const cs = closed(b.a, b.tf), c = cs.find(x => x.t === b.tg);
     if (!c) return;
     if (c.c === c.o) { if (++b.rf > 3) { if (primary) cycleDone(); else b.done = true; return; } b.tg += b.tf * 60000; b.st = 'armed'; return; }
-    if (b.d * (c.c - c.o) > 0) { if (primary) { cycleDone(); if (!AB.st) AB.msg = 'won'; } else b.done = true; return; }
-    if (b.k < S.gale) { b.k++; b.tg += b.tf * 60000; b.st = 'armed'; }
-    else { if (primary) cycleDone(); else b.done = true; }
+    if (b.d * (c.c - c.o) > 0) { if (primary) { cycleDone(); if (!AT.st) AT.msg = 'won'; } else b.done = true; return; }
+    if (b.k < b.g) {                                               // lost: gale k+1, never more than the cap saved with the signal
+      const nextTs = b.tg + b.tf * 60000;
+      const je = S.jr.find(x => x.a === b.a && x.tf === b.tf && x.tg === b.tg0);
+      if (je && (je.r === '?' || je.sk || (je.ev || []).some(x => x.k === b.k + 1))) { if (primary) cycleDone(); else b.done = true; return; }   // never place a gale the journal already recorded (unresolved, skipped, or its candle already judged)
+      let dec;                                                     // share the journal's decision (resolveAll runs first) so the order and the record always agree
+      if (b.sm) dec = (je && je.nx && je.nx.k === b.k + 1) ? { act: je.nx.act, d: je.nx.d } : galeDecision(cs, b.d, b.tg0, nextTs);
+      else dec = { act: 'same', d: b.d };
+      if (dec.act === 'skip') {                                    // smart gale insurance: do not double into an unclear trend
+        if (primary) { cycleDone(); if (!AT.st) AT.msg = 'smart gale: gale skipped (insurance)'; } else b.done = true;
+        return;
+      }
+      if (dec.act === 'flip') b.d = dec.d;                         // smart gale rollover: the trend turned, gale on the other side
+      b.k++; b.tg = nextTs; b.st = 'armed';
+      b.msg = `Gale ${b.k} armed ${b.d > 0 ? 'CALL' : 'PUT'} @ ${fm(b.tg)}${dec.act === 'flip' ? ' (rollover)' : ''}`;
+    } else { if (primary) cycleDone(); else b.done = true; }
   }
 }
-function autoBet() {                                           // place the entry at the scheduled candle, then gale on losses
-  if (!S.ab) { ABQ = []; if (AB.st) cycleDone(); return; }
-  if (S.tf !== 1) { ABQ = []; if (AB.st) cycleDone(); AB.msg = '1-min only on this page'; return; }
+function autoTrade() {                                           // place the entry at the scheduled candle, then gale on losses
+  if (!S.ab) { ATQ = []; if (AT.st) cycleDone(); return; }
+  if (S.tf !== 1) { ATQ = []; if (AT.st) cycleDone(); AT.msg = '1-min only on this page'; return; }
   const now = srv();
-  if (!AB.st && LV && LV.v && LV.v.d && !LV.mk && cur()) armBet(cur(), LV.v.d, LV.tg);
-  if (AB.st) stepBet(AB, now, true);
-  if (ABQ.length) { ABQ.forEach(b => stepBet(b, now, false)); ABQ = ABQ.filter(b => !b.done); if (!AB.st && ABQ.length) AB = ABQ.shift(); }
+  if (AT.st || ATQ.length) resolveAll();                         // resolve closed candles first so stepTrade reads the journal's gale decision
+  armPending(now);
+  if (!AT.st && LV && LV.v && LV.v.d && !LV.mk && cur()) armTrade(cur(), LV.v.d, LV.tg);
+  if (AT.st) stepTrade(AT, now, true);
+  if (ATQ.length) { ATQ.forEach(b => stepTrade(b, now, false)); ATQ = ATQ.filter(b => !b.done); if (!AT.st && ATQ.length) AT = ATQ.shift(); }
 }
-function scanList() { const p = +S.pay || 0; return Object.keys(CAT).filter(c => CAT[c].pay >= p); }
+const payOk = c => !!(CAT[c] && CAT[c].pay >= (+S.pay || 0));
+function scanList() { return Object.keys(CAT).filter(payOk); }
 function scanStart() {
   if (mktTimer) { clearInterval(mktTimer); mktTimer = null; }
   SCAN.q = scanList(); SCAN.i = 0; SCAN.res = {}; SCAN.ign = new Set(); SCAN.round = 0; SCAN.busy = false; SCAN.hit = false; mktSel = ''; mktNote = '';
@@ -568,74 +766,96 @@ function cdText() {                                              // seconds unti
 }
 function mktClose() {
   if (mktTimer) { clearInterval(mktTimer); mktTimer = null; }
-  if (!mktSel) return;
   mktSel = ''; drawMkt();
 }
 function mktOpen(code) {                                         // detail stays 5s, then returns to the plain row
   if (mktTimer) { clearInterval(mktTimer); mktTimer = null; }
   mktSel = code; mktT = Date.now(); drawMkt();
   mktTimer = setInterval(() => {
-    if (Date.now() - mktT >= 5000) { mktClose(); return; }
     const el = sh && sh.querySelector('.mktcd');
+    if (!(SCAN.on || SCAN.hit)) { if (el) el.textContent = 'Expired'; mktClose(); return; }
+    if (Date.now() - mktT >= 5000) { mktClose(); return; }
     if (el) el.textContent = cdText();
   }, 250);
 }
-const keepSub = code => code === act || code === S.asset || AB.a === code || ABQ.some(b => b.a === code) || S.jr.some(e => !e.r && e.a === code);
+const keepSub = code => code === act || code === S.asset || AT.a === code || ATQ.some(b => b.a === code) || S.jr.some(e => !e.r && e.a === code);
 function scorePair(c) {
   if (!c || c.length < 60) return { n: c ? c.length : 0, v: null };
   return { n: c.length, v: verdict(analyze(c)) };
 }
+function cancelMarketTrade(code) {                               // Ignore cancels a signal already caught by auto trade
+  S.jr = S.jr.filter(e => !(e.a === code && !e.r));
+  ATQ = ATQ.filter(b => b.a !== code);
+  if (AT.st && AT.a === code) cycleDone();
+  if (LV && LV.a === code) LV = null;
+  save();
+}
 function mktAct(kind, code) {                                    // inline row actions in the Market scan list
   if (mktTimer) { clearInterval(mktTimer); mktTimer = null; }
-  if (kind === 'ign') { SCAN.ign.add(code); delete SCAN.res[code]; mktSel = ''; drawMkt(); if (SCAN.on && !SCAN.busy) scanStep(); return; }
+  if (kind === 'ign') {
+    SCAN.ign.add(code); delete SCAN.res[code]; mktSel = '';
+    const label = (CAT[code] || {}).label || code;
+    if (S.ac || S.jr.some(e => e.a === code && !e.r)) { cancelMarketTrade(code); mktNote = `Ignored ${label} and removed its pending trade`; }
+    else mktNote = `Ignored ${label}`;
+    drawMkt(); draw(); if (SCAN.on && !SCAN.busy) scanStep(); return;
+  }
+  if (!SCAN.on) return;
   const r = SCAN.res[code];
-  if (!CAT[code] || !r || !r.v || !r.v.d) return;
+  if (!payOk(code) || !r || !r.v || !r.v.d) return;
+  resolveAll();
   const st = S.tf * 60000, now = srv(), c = closed(code, S.tf);
   const lastT = c.length ? c[c.length - 1].t : (Math.floor(now / st) * st - st);
   let tg = lastT + S.lead * st; while (tg < now + 20000) tg += st;
   const v = r.v;
+  if (signalBlocked(code, S.tf, tg, now)) {
+    mktNote = `${CAT[code].label} skipped: gale cycle still running`;
+    mktSel = ''; drawMkt(); return;
+  }
   logSig(code, v, tg);
   S.asset = code; swDone = true; save();
   lastB = Math.floor(now / st);
   LV = { a: code, v, tg, hz: Math.round((tg - lastT) / st), at: now, mk: '' };
   mktSel = '';
-  let abTxt = '';
+  let atTxt = '';
   if (S.ab) {
-    if (S.tf !== 1) abTxt = ' · auto-bet 1m only';
-    else { armBet(code, v.d, tg); abTxt = ' · auto-bet armed'; }
+    if (S.tf !== 1) atTxt = ' · auto trade 1m only';
+    else { armTrade(code, v.d, tg); atTxt = ' · auto trade armed'; }
   }
-  mktNote = `Added ${CAT[code].label} ${v.d > 0 ? 'BUY' : 'SELL'} @ ${fm(tg)} to journal${abTxt}`;
+  mktNote = `Added ${CAT[code].label} ${v.d > 0 ? 'BUY' : 'SELL'} @ ${fm(tg)} to journal${atTxt}`;
   draw(); drawMkt();
   switchAsset(code, true);
   if (c.length < 90) reqHist(code, true);
 }
-function autoCatch(code, sc) {                                    // Auto catch: log every market signal like "Add signal", but without moving the chart
+function autoTradeSignal(code, sc) {                                    // Auto trade signal: log every market signal like "Add signal", but without moving the chart
   if (!S.ac || !sc || !sc.v || !sc.v.d || SCAN.ign.has(code)) return false;
-  if (S.jr.some(e => e.a === code && e.tf === S.tf && !e.r)) return false;   // one live entry per pair at a time
+  if (!payOk(code)) return false;
   const st = S.tf * 60000, now = srv(), c = closed(code, S.tf);
   const lastT = c.length ? c[c.length - 1].t : Math.floor(now / st) * st - st;
   let tg = lastT + S.lead * st; while (tg < now + 20000) tg += st;
+  if (signalBlocked(code, S.tf, tg, now)) { sc.blk = 1; return false; }   // tell the list this signal was skipped, so it is not mistaken for an unplaced trade
   logSig(code, sc.v, tg);
+  if (S.ab && S.tf === 1) armTrade(code, sc.v.d, tg);
   return true;
 }
 function scanStep() {
   if (!SCAN.on || SCAN.busy) return;
+  resolveAll();
   if (!SCAN.q.length) { SCAN.q = scanList(); SCAN.i = 0; }
   if (SCAN.i >= SCAN.q.length) {
-    SCAN.hit = true; SCAN.on = false; SCAN.i = 0; mktB = Math.floor(srv() / (S.tf * 60000)); drawMkt(); return;  // wait for next candle before rescanning
+    SCAN.hit = true; SCAN.on = false; SCAN.i = 0; SCAN.q = []; mktB = Math.floor(srv() / (S.tf * 60000)); drawMkt(); return;  // wait for next candle before rescanning
   }
   const code = SCAN.q[SCAN.i];
   if (SCAN.ign.has(code)) { SCAN.i++; drawMkt(); setTimeout(scanStep, 60); return; }
   const c = closed(code, S.tf);
   if (c.length >= 60) {
     SCAN.res[code] = scorePair(c);
-    autoCatch(code, SCAN.res[code]);
+    autoTradeSignal(code, SCAN.res[code]);
     SCAN.i++; drawMkt(); setTimeout(scanStep, 120); return;
   }
   SCAN.busy = true;
   const finish = () => {
     const c2 = closed(code, S.tf);
-    if (!SCAN.ign.has(code)) { SCAN.res[code] = scorePair(c2); autoCatch(code, SCAN.res[code]); }
+    if (!SCAN.ign.has(code)) { SCAN.res[code] = scorePair(c2); autoTradeSignal(code, SCAN.res[code]); }
     if (!keepSub(code)) { try { window.postMessage({ gsbCmd: 'unscan', code }, '*'); } catch (e) { } }
     SCAN.busy = false; SCAN.i++; drawMkt(); setTimeout(scanStep, 150);
   };
@@ -658,15 +878,21 @@ function scanStep() {
 }
 function drawMkt() {
   if (!sh) return;
-  const rows = Object.entries(SCAN.res).filter(([c, r]) => CAT[c] && !SCAN.ign.has(c) && r && typeof r.n === 'number' && (!r.v || typeof r.v.conf === 'number')).map(([c, r]) => Object.assign({ c }, r)).sort((a, b) => ((b.v && b.v.conf) || 0) - ((a.v && a.v.conf) || 0));
+  const rows = Object.entries(SCAN.res).filter(([c, r]) => payOk(c) && !SCAN.ign.has(c) && r && typeof r.n === 'number' && (!r.v || typeof r.v.conf === 'number')).map(([c, r]) => Object.assign({ c }, r)).sort((a, b) => ((b.v && b.v.conf) || 0) - ((a.v && a.v.conf) || 0));
   const sig = rows.filter(r => r.v && r.v.d).length;
   const bd = $('#mbadge');
-  if (bd) { bd.hidden = !sig; bd.textContent = sig > 99 ? '99+' : String(sig); }
+  if (bd) { bd.hidden = !sig || (!SCAN.on && !SCAN.hit); bd.textContent = sig > 99 ? '99+' : String(sig); }
+  const ms = $('#ms'), msl = $('#msl'), msd = $('#msd'), mx = $('#mx');
+  const scanning = SCAN.on || SCAN.hit;
+  if (ms) { ms.disabled = scanning; ms.setAttribute('aria-busy', scanning ? 'true' : 'false'); }
+  if (msl) msl.textContent = scanning ? 'Scanning' : 'Scan market';
+  if (msd) msd.hidden = !scanning;
+  if (mx) mx.disabled = !scanning;
   $('#mi').textContent = `${rows.length} scanned · ${SCAN.round} rounds · ${sig} signals · ${SCAN.busy ? 'fetching…' : SCAN.on ? 'scanning…' : SCAN.hit ? (sig ? 'stopped · signals' : 'waiting next candle') : 'idle'}` + (mktNote ? ' · ' + mktNote : '');
-  const cd = cdText();
+  const cd = cdText(), exp = !SCAN.on;                             // rows are only actionable while a round is running; while waiting for the next candle they are expired and Add is disabled
   $('#ml').innerHTML = rows.slice(0, 40).map(r => {
     const cm = CAT[r.c] || { label: r.c, pay: 0 }, v = r.v, open = !!(r.c === mktSel && v && v.d);
-    const cls = 'mktrow' + (v && v.d ? (v.d > 0 ? ' up' : ' dn') : '') + (open ? ' on' : '');
+    const cls = 'mktrow' + (v && v.d ? (v.d > 0 ? ' up' : ' dn') : '') + (open ? ' on' : '') + (exp ? ' expired' : '');
     const sma = r.sma !== undefined ? r.sma.toFixed(4) : '—';
     const stoch = typeof r.stoch === 'number' ? r.stoch.toFixed(1) : '—';
     const sLabel = v && v.d === 1 && v.conf > 70 ? 'Bullish structure (HH+HL)' : '';
@@ -676,9 +902,9 @@ function drawMkt() {
     const eLabel = v && v.d === -1 ? 'EMA 9 below 21 (agreement)' : '';
     const detailLabels = [sLabel, bLabel, obLabel, dzLabel, eLabel].filter(l => l).join(' · ');
     const mcp = v && v.d ? `<button class=mcopy data-a=cp data-c="${r.c}" title="Copy signal"><svg class=ic><use href="#i-copy"/></svg></button>` : '';
-    const line = `<div class=mktline><span>${cm.label} · ${cm.pay}% · ${r.n} bars · ${v ? (v.d ? (v.d > 0 ? 'BUY' : 'SELL') : 'no') + ' · ' + v.conf : '…'}</span>${mcp}</div>`;
+    const line = `<div class=mktline><span>${cm.label} · ${cm.pay}% · ${r.n} bars · ${v ? (v.d ? (v.d > 0 ? 'BUY' : 'SELL') : 'no') + ' · ' + v.conf : '…'}${r.blk && v && v.d ? ' · skipped (gale running)' : ''}</span>${mcp}</div>`;
     const detailLine = detailLabels ? `<div class=mktdetail>${detailLabels}</div>` : '';
-    const act = open ? `<div class=mktact><div class=mktmeta><span class=mktsc>Score ${v.conf}</span><span class=mktcd>${cd}</span></div><div class=mktbtns><button class=go data-a=add data-c="${r.c}">Add signal</button><button data-a=ign data-c="${r.c}">Ignore</button></div></div>` : '';
+    const act = open ? `<div class=mktact><div class=mktmeta><span class=mktsc>Score ${v.conf}</span><span class="mktcd${exp ? ' expired' : ''}">${exp ? 'Expired' : cd}</span></div><div class=mktbtns><button class=go data-a=add data-c="${r.c}"${exp ? ' disabled' : ''}>Add signal</button><button class=solid data-a=ign data-c="${r.c}">Ignore</button></div></div>` : '';
     return `<div class="${cls}" data-c="${r.c}">${line}${detailLine}${act}</div>`;
   }).join('');
 }
@@ -704,10 +930,10 @@ function build() {
   sh = h.attachShadow({ mode: 'open' });
   sh.innerHTML = `<style>
 :host{all:initial}*{box-sizing:border-box}[hidden]{display:none!important}
-#p{--bg:#0f1226;--card:#171b33;--bd:#262c4d;--chip:#20264a;--ink:#eef0ff;--mu:#9aa3c7;--ac:#8080ff;--up:#34d399;--dn:#ff6b70;--wr:#f0b429;position:fixed;top:64px;right:12px;width:400px;max-width:94vw;height:min(760px,calc(100vh - 80px));max-height:none;z-index:2147483647;display:flex;flex-direction:column;background:var(--bg);color:var(--ink);font:13px/1.45 system-ui,'Segoe UI',sans-serif;border:1px solid var(--bd);border-radius:18px;box-shadow:0 10px 40px #000a;overflow:hidden}
+#p{--bg:#0f1226;--card:#171b33;--bd:#262c4d;--chip:#20264a;--ink:#eef0ff;--mu:#9aa3c7;--ac:#8080ff;--up:#34d399;--dn:#ff6b70;--wr:#f0b429;--g1:#5b5bf0;--g2:#8b5cf6;position:fixed;top:64px;right:12px;width:400px;max-width:94vw;height:min(760px,calc(100vh - 80px));max-height:none;z-index:2147483647;display:flex;flex-direction:column;background:var(--bg);color:var(--ink);font:13px/1.45 system-ui,'Segoe UI',sans-serif;border:1px solid var(--bd);border-radius:18px;box-shadow:0 10px 40px #000a;overflow:hidden}
 svg.ic{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 #h{display:flex;align-items:center;gap:10px;padding:10px 12px;background:var(--card);border-bottom:1px solid var(--bd);cursor:grab;user-select:none;touch-action:none}#h:active{cursor:grabbing}
-.logo{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;background:linear-gradient(135deg,#5b5bf0,#8b5cf6);color:#fff}
+.logo{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;background:linear-gradient(135deg,var(--g1),var(--g2));color:#fff}
 #h b{flex:1;font-size:15px;font-weight:800}
 .b{font-size:11px;font-weight:600;padding:3px 9px;border-radius:20px;background:#34d39926;color:var(--up);white-space:nowrap}.b.w{background:#f0b42926;color:var(--wr)}
 #mn{width:28px;height:28px;padding:0;line-height:1}
@@ -726,8 +952,16 @@ svg.ic{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;strok
 .card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:12px;display:grid;gap:10px}
 select,input:not([type=checkbox]),button{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:9px 11px;min-width:0}
 button{cursor:pointer;font-weight:600}:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
-.go{display:flex;align-items:center;justify-content:center;gap:8px;border:0;color:#fff;background:linear-gradient(135deg,#5b5bf0,#8b5cf6);padding:12px;font-size:14px}
+.go{display:flex;align-items:center;justify-content:center;gap:8px;border:0;color:#fff;background:linear-gradient(135deg,var(--g1),var(--g2));padding:12px;font-size:14px}
 .ghost{background:var(--chip);border-color:transparent;color:var(--ac)}
+.solid{background:var(--chip);border-color:transparent;color:var(--ink)}
+:is(.go,.solid,.ghost):disabled{opacity:.45;cursor:not-allowed}
+.go:hover:not(:disabled){filter:brightness(1.12)}
+:is(.solid,.ghost):hover:not(:disabled){border:1px solid transparent;background:linear-gradient(var(--chip),var(--chip)) padding-box,linear-gradient(135deg,var(--g1),var(--g2)) border-box;color:var(--ink)}
+.dots{display:inline-flex;gap:3px;align-items:center}
+.dots i{width:4px;height:4px;border-radius:50%;background:currentColor;opacity:.35}
+@keyframes gsbDot{0%,60%,100%{opacity:.3;transform:translateY(0)}30%{opacity:1;transform:translateY(-2px)}}
+@media (prefers-reduced-motion:no-preference){.dots i{animation:gsbDot 1.05s ease-in-out infinite}.dots i:nth-child(2){animation-delay:.15s}.dots i:nth-child(3){animation-delay:.3s}}
 .r{display:flex;gap:6px}.r>*{flex:1}
 .chips{display:flex;flex-wrap:wrap;gap:6px}.chips button,.chips span{padding:5px 12px;border-radius:20px;background:var(--chip);border-color:transparent;font-size:12px;color:var(--mu)}
 #tfs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;-ms-overflow-style:none;padding-bottom:2px}
@@ -742,24 +976,24 @@ button{cursor:pointer;font-weight:600}:focus-visible{outline:2px solid var(--ac)
 #sc{--p:0;--rc:var(--ac);isolation:isolate;position:relative;width:96px;height:96px;border-radius:50%;display:grid;place-items:center;align-content:center;font-size:27px;font-weight:800;line-height:1;background:conic-gradient(var(--rc) calc(var(--p)*1%),var(--chip) 0)}
 #sc::before{content:"";position:absolute;inset:8px;border-radius:50%;background:var(--card);z-index:-1}#sc small{font-size:11px;font-weight:500;margin-top:-12px}
 .pill{justify-self:start;padding:6px 14px;border-radius:20px;font-weight:800;background:var(--chip);color:var(--mu)}.pill.up{background:var(--up);color:#06231a}.pill.dn{background:var(--dn);color:#2a0a0c}
-.sigrow{display:flex;align-items:center;gap:8px}.cp{width:30px;height:30px;padding:0;border-radius:10px;display:grid;place-items:center;background:var(--chip);border:1px solid var(--bd);color:var(--mu);cursor:pointer}.cp:hover{color:var(--ink)}.cp.ok{color:var(--up);border-color:var(--up)}.cp .ic{width:16px;height:16px}
+.sigrow{display:flex;align-items:center;gap:4px}.cp{width:30px;height:30px;padding:0;border-radius:10px;display:grid;place-items:center;background:var(--chip);border:1px solid var(--bd);color:var(--mu);cursor:pointer}.cp:hover{color:var(--ink)}.cp.ok{color:var(--up);border-color:var(--up)}.cp .ic{width:16px;height:16px}
 .meta{display:flex;gap:14px}.meta div{display:grid}small,.m{color:var(--mu);font-size:11px}
 .up{color:var(--up)}.dn{color:var(--dn)}.am{color:var(--wr)}h3{margin:0;font-size:13px;font-weight:700}
 .cdr{display:flex;justify-content:space-between;align-items:center;gap:8px}.cr{display:grid;justify-items:end;font-size:11px;color:var(--mu)}
 #cd{font-size:34px;font-weight:800;font-variant-numeric:tabular-nums;line-height:1.05}
-.bar{height:6px;border-radius:3px;background:var(--chip);overflow:hidden}.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,#5b5bf0,#8b5cf6)}
+.bar{height:6px;border-radius:3px;background:var(--chip);overflow:hidden}.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--g1),var(--g2))}
 #gl{display:grid;grid-template-columns:repeat(auto-fit,minmax(70px,1fr));gap:6px}#gl div{background:var(--chip);border-radius:10px;padding:6px 8px;font-size:11px}
-.kv{display:flex;justify-content:space-between;color:var(--mu);font-size:12px}.kv b{color:var(--ink)}
+.kv{display:flex;justify-content:space-between;color:var(--mu);font-size:12px}.kv b{color:var(--ink)}.kv a{color:var(--ac);overflow-wrap:anywhere}
 .set{display:flex;justify-content:space-between;align-items:center;gap:10px;font-weight:500}.set input[type=number]{width:84px}.set select{max-width:55%}
 input[type=checkbox]{appearance:none;width:42px;height:26px;border-radius:13px;background:var(--bd);position:relative;flex:none;cursor:pointer;margin:0}
 input[type=checkbox]::after{content:"";position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#fff}
 input[type=checkbox]:checked{background:var(--ac)}input[type=checkbox]:checked::after{left:19px}
-.mktrow{display:grid;gap:2px;padding:10px 4px;border-bottom:1px solid var(--bd);cursor:default}.mktrow.up,.mktrow.dn{cursor:pointer}.mktrow:hover,.mktrow.on{background:var(--chip)}
-.mktline{display:flex;justify-content:space-between;gap:8px}.mktdetail{color:var(--mu);font-size:11px}
-.mktline>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.mcopy{flex:none;width:26px;height:26px;padding:0;border-radius:8px;display:grid;place-items:center;background:var(--chip);border:1px solid var(--bd);color:var(--mu);cursor:pointer}.mcopy:hover{color:var(--ink)}.mcopy.ok{color:var(--up);border-color:var(--up)}.mcopy .ic{width:14px;height:14px}
-.mktact{display:grid;gap:6px;padding:6px 0 2px;font-size:12px}.mktmeta{display:flex;justify-content:space-between;align-items:center}.mktsc{color:var(--mu)}.mktcd{color:var(--wr);font-variant-numeric:tabular-nums}.mktbtns{display:flex;gap:6px}.mktbtns button{flex:1;padding:7px 6px;font-size:12px}
-details{border-bottom:1px solid var(--bd);padding:6px 0}summary{cursor:pointer;font-weight:600}.ev{color:var(--mu);font-size:11px;padding:4px 0 0 10px}
-.jbday{display:grid;gap:2px;margin:10px 0}.jbhead{font-size:11px;font-weight:700;color:var(--mu);text-transform:uppercase;letter-spacing:.4px;border-bottom:1px solid var(--bd);padding-bottom:4px}
+.mktrow{display:grid;gap:2px;padding:10px 4px;border-bottom:1px solid var(--bd);cursor:default}.mktrow.up,.mktrow.dn{cursor:pointer}.mktrow:hover,.mktrow.on{background:var(--chip)}.mktrow.expired{cursor:default;opacity:.72}
+.mktline{display:flex;justify-content:space-between;align-items:flex-start;gap:4px}.mktdetail{color:var(--mu);font-size:11px}
+.mktline>span{min-width:0;flex:1 1 auto;white-space:normal;overflow-wrap:anywhere;line-height:1.35}.mcopy{flex:none;width:26px;height:26px;padding:0;border-radius:8px;display:grid;place-items:center;background:var(--chip);border:1px solid var(--bd);color:var(--mu);cursor:pointer}.mcopy:hover{color:var(--ink)}.mcopy.ok{color:var(--up);border-color:var(--up)}.mcopy .ic{width:14px;height:14px}
+.mktact{display:grid;gap:6px;padding:6px 0 2px;font-size:12px}.mktmeta{display:flex;justify-content:space-between;align-items:center}.mktsc{color:var(--mu)}.mktcd{color:var(--wr);font-variant-numeric:tabular-nums}.mktcd.expired{color:var(--dn)}.mktbtns{display:flex;gap:6px}.mktbtns button{flex:1;padding:7px 6px;font-size:12px}
+details{border-bottom:1px solid var(--bd);padding:6px 0}.card>details{border:0;padding:0}.card>details>summary{padding:2px 0}.card>details[open]>summary{margin-bottom:2px}.card>details>.set{margin-top:8px}summary{cursor:pointer;font-weight:600}.ev{color:var(--mu);font-size:11px;padding:4px 0 0 10px}
+.jbday{display:grid;gap:2px;margin:10px 0}.jbhead{font-size:11px;font-weight:700;color:var(--mu);text-transform:uppercase;letter-spacing:.4px;border-bottom:1px solid var(--bd);padding-bottom:4px}.jbstat{font-size:11px;color:var(--mu);margin-top:4px;padding-top:4px;border-top:1px dashed var(--bd)}
 #st2{line-height:1.6}
 canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display:block}
 #lg{display:flex;gap:6px}#lg button{padding:6px 14px;border-radius:20px;background:var(--chip);border-color:transparent;color:var(--mu);font-size:12px}#lg button.on{background:var(--ac);color:#10132a}
@@ -778,29 +1012,30 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
 <div id=w><div id=c>
 <section class="v" id=v-scan>
  <select id=as></select>
- <div class=chips id=tfs><button data-tf=1>1 min</button><button data-tf=2>2 min</button><button data-tf=3>3 min</button><button data-tf=5>5 min</button><button data-tf=10>10 min</button></div>
+ <div class=chips id=tfs><button data-tf=1 title="1 minute timeframe">1 min</button><button data-tf=2 title="2 minute timeframe">2 min</button><button data-tf=3 title="3 minute timeframe">3 min</button><button data-tf=5 title="5 minute timeframe">5 min</button><button data-tf=10 title="10 minute timeframe">10 min</button></div>
  <div class=card><canvas id=cv></canvas></div>
  <div class=card><div class=cdr><div><div id=lb class=m>Next candle in</div><div id=cd>--:--</div></div><div class=cr><span id=clk></span></div></div><div class=bar><i id=cdb></i></div></div>
  <button class=go id=sn><svg class=ic><use href="#i-scan"/></svg>Scan now</button>
  <label class="card set"><span>Scan every candle (auto)</span><input type=checkbox data-k=auto></label>
  <div class="card hero"><div id=sc><b id=scv>--</b></div><div class=hr><div class=sigrow><div id=sig class=pill>–</div><button class=cp id=cp title="Copy signal" hidden><svg class=ic><use href="#i-copy"/></svg></button></div><div id=scm class=m></div><div class=meta><div><small>Asset</small><b id=ra>-</b></div><div><small>TF</small><b id=rt>-</b></div><div><small>Payout</small><b id=rp>-</b></div></div></div></div>
  <div class=card id=glc hidden><h3>Entry and gale</h3><div id=gl></div></div>
+ <div class=card id=gdc hidden><h3>Gale decision</h3><div id=gdv></div></div>
  <div class=card><h3>Patterns</h3><div id=pt class=chips></div><div id=nt class=m></div><div class=kv><span>Agreement <b id=agr>-</b></span><span>Break-even <b id=be>-</b></span></div></div>
  <button class="go ghost" id=bt><svg class=ic><use href="#i-back"/></svg>Backtest</button><div id=btr class=m></div>
  <p id=disc class=m style="margin:0">Educational tool, not financial advice. OTC prices are generated by the broker: test with the backtest and the journal on a demo account before trusting any signal.</p>
 </section>
 <section class="v" id=v-mkt hidden>
- <div class=r><button class=go id=ms><svg class=ic><use href="#i-scan"/></svg>Scan market</button><button id=mx>Stop</button></div>
+ <div class=r><button class=go id=ms aria-busy=false><svg class=ic><use href="#i-scan"/></svg><span id=msl>Scan market</span><span class=dots id=msd hidden aria-hidden=true><i></i><i></i><i></i></span></button><button class=solid id=mx disabled>Stop</button></div>
  <div class=m id=mi>Market scan idle.</div>
  <div class=card><div id=ml></div></div>
- <label class="set"><span>Auto catch signals</span><input type=checkbox data-k=ac></label>
- <div class=m>Fetches history for every OTC pair at or above the payout setting over the socket (does not move the chart). Ranks by score; stops after a round that finds signals. Click a signal row for score, countdown and Add signal / Ignore (closes after 5s). Add logs to the journal (and arms auto-bet if on) without leaving this tab. Auto catch logs every market signal like Add.</div>
+ <label class="set"><span>Auto trade signals</span><input type=checkbox data-k=ac></label>
+ <div class=m>Fetches history for every OTC pair at or above the payout setting over the socket (does not move the chart). Ranks by score; stops after a round that finds signals. Click a signal row for score, countdown and Add signal / Ignore (closes after 5s). Add logs to the journal (and arms auto trade if on) without leaving this tab. Auto trade signal logs every market signal like Add.</div>
 </section>
 <section class="v" id=v-jr hidden>
- <div class=card><h3>Journal</h3><div id=st2></div><div id=jl></div>
-  <div class=r><button class=ghost id=cl>Clear</button><button class=ghost id=jb>JBook</button></div>
-  <div id=jbk hidden><div class=set><span>Filter by date</span><input type=date id=jbd></div><div id=jbl></div></div>
- </div>
+ <div class=card><h3>Recent</h3><div id=st2></div><div id=jl></div>
+   <div class=r><button class=ghost id=cl>Clear</button></div>
+  </div>
+  <div class=card><h3>Records</h3><div class=set><span>Filter by date</span><input type=date id=jbd></div><div id=jbl></div></div>
 </section>
 <section class="v" id=v-set hidden>
  <div class=card><h3>Entry and gale</h3>
@@ -809,15 +1044,36 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
   <div class=set><span>Stake</span><input data-k=stake type=number step=0.01 min=0.01></div>
   <div class=set><span>Multiplier</span><input data-k=mult type=number step=0.1 min=1 max=5></div>
   <label class="set"><span>Skip signals during a gale cycle</span><input type=checkbox data-k=skp></label>
-  <label class="set"><span>Auto-bet on signal (real orders)</span><input type=checkbox data-k=ab></label>
+  <label class="set"><span>Auto trade on signal (real orders)</span><input type=checkbox data-k=ab></label>
   <div id=abw class=m></div>
  </div>
  <div class=card><h3>Broker</h3>
   <div class=set><span>Payout %</span><input data-k=pay type=number min=50 max=99></div>
   <div class=set><span>Min quality</span><select data-k=minq><option value=low>Low</option><option value=medium>Medium</option><option value=high>High</option></select></div>
   <div class=set><span>Timezone</span><select data-k=tz><option value=auto>Auto</option>${[-720, -660, -600, -540, -480, -420, -360, -300, -240, -210, -180, -120, -60, 0, 60, 120, 180, 210, 240, 270, 300, 330, 345, 360, 390, 420, 480, 540, 570, 600, 660, 720, 780, 840].map(m => `<option value="${m}">${fmtOff(m)}</option>`).join('')}</select></div>
- </div>
- <div class=card><h3>Panel</h3><button class=ghost id=rp2>Reset panel position</button><small>Drag the title bar to move the panel. On the left half of the screen the menu moves to the left.</small></div>
+  </div>
+   <div class=card><h3>Open Feed</h3>
+    <label class="set"><span>Share broker data with other Goshen users</span><input type=checkbox data-k=shareP2p></label>
+    <div class=set><span>Relay URL</span><input data-k=p2pUrl type=text placeholder="http://localhost:3001" style="max-width:62%"></div>
+    <div class=m id=p2pw>Open Feed off: nothing leaves this device.</div>
+    <div class=m>Opt-in, off by default. When on, the extension shares the broker ticks and candle history it already receives with the Goshen relay so other extensions and the mobile app can read the same broker's feed. Data is keyed per broker, checks for price conflicts and expires automatically. Turn it off to stop sharing immediately.</div>
+   </div>
+   <div class=card><details id=adv><summary><b>Advanced options</b></summary>
+   <div class=m style="margin:8px 0">Optional score indicators and gale behaviour. They apply to the next scan, to Market scan and to the Backtest.</div>
+   <label class="set"><span>Stochastic (14,3) in the score</span><input type=checkbox data-k=xst></label>
+   <label class="set"><span>SMA 7 (M7) in the score</span><input type=checkbox data-k=x7></label>
+   <label class="set"><span>SMA 20/50 (M20) trend in the score</span><input type=checkbox data-k=x20></label>
+   <label class="set"><span>Smart gale (re-check the trend before each gale)</span><input type=checkbox data-k=sg></label>
+   <div class=m style="margin-top:8px">Smart gale: after a lost entry the bot compares today's trend with the trend at your first entry. Trend still backs the trade: gale as planned. Trend turned against it: rollover (gale on the other side). Trend faded or price is running away: insurance (the gale is skipped, no doubled stake).</div>
+  </details></div>
+  <div class=card><h3>Panel</h3><button class=ghost id=rp2>Reset panel position</button><small>Drag the title bar to move the panel. On the left half of the screen the menu moves to the left.</small></div>
+  <div class=card><h3>About</h3>
+   <div class=m>Goshen Signal Bot is a free educational tool. Settings and journal entries stay on this device.</div>
+   <div class=kv><span>Creator</span><b>OXiA Digital</b></div>
+   <div class=kv><span>Developer contact</span><a href="mailto:dev@oxia.digital">dev@oxia.digital</a></div>
+   <div class=kv><span>Website</span><a href="http://oxia.digital/agency" target="_blank" rel="noopener noreferrer">oxia.digital/agency</a></div>
+   <button class=go id=dn>Donate</button>
+  </div>
 </section>
 </div>
 <nav id=nv>
@@ -835,7 +1091,16 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
     el.onchange = () => {
       S[k] = box ? el.checked : num.includes(k) ? +el.value : el.value;
       save(); lastB = -1; draw();
+      if (k === 'xst' || k === 'x7' || k === 'x20' || k === 'sg') { SCAN.res = {}; drawMkt(); rescanSoon(30); }   // the score rules changed: rescore
       if (k === 'tz') { updateTzOpt(); drawMkt(); }
+      if (k === 'shareP2p') { P2POUT = []; p2pBarIdx = 0; p2pNote = ''; if (S.shareP2p) p2pEnsureId(); p2pDraw(); }
+      if (k === 'p2pUrl') { p2pNote = ''; p2pDraw(); }
+      if (k === 'pay') {
+        if (mktSel && !payOk(mktSel)) mktSel = '';
+        Object.keys(SCAN.res).forEach(c => { if (!payOk(c)) delete SCAN.res[c]; });
+        SCAN.q = []; drawMkt();
+        if (SCAN.on && !SCAN.busy) scanStep();
+      }
     };
   });
   $('#tfs').querySelectorAll('button').forEach(b => b.onclick = () => {
@@ -856,12 +1121,12 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
   $('#cp').onclick = copySig;
   $('#bt').onclick = () => { $('#btr').textContent = 'Running…'; setTimeout(() => { $('#btr').innerHTML = bt(); }, 30); };
   $('#cl').onclick = () => { jrClearedAt = Date.now(); draw(); };   // clear the current screen only; saved journal stays
-  $('#jb').onclick = () => { const b = $('#jbk'); b.hidden = !b.hidden; if (!b.hidden) drawJBook(); };
   $('#jbd').onchange = () => drawJBook();
   sh.querySelectorAll('#nv button').forEach(b => b.onclick = () => setTab(b.dataset.v));
   $('#rp2').onclick = () => { placeDefault(); save(); };
-  $('#ms').onclick = () => { SCAN.on = true; scanStart(); };
-  $('#mx').onclick = () => { SCAN.on = false; SCAN.hit = false; mktNote = ''; drawMkt(); };
+  $('#dn').onclick = () => { try { window.open('mailto:dev@oxia.digital?subject=Support%20Goshen%20Signal%20Bot', '_blank', 'noopener'); } catch (e) { } };
+  $('#ms').onclick = () => { if (SCAN.on || SCAN.hit) return; SCAN.on = true; scanStart(); };
+  $('#mx').onclick = () => { SCAN.on = false; SCAN.hit = false; mktNote = ''; mktClose(); };
   let mktClickT = null, mktClickC = '';
   $('#ml').onclick = e => {                                        // signal rows: single click = detail, double click = switch chart
     const b = e.target.closest('button[data-a]');
@@ -903,4 +1168,4 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
   if (S.pos) place(S.pos.x, S.pos.y); else placeDefault();
   setTab(S.tab || 'sig');
 }
-load().then(() => { detectBrokerTz(); build(); updateTzOpt(); draw(); chart(cur() ? closed(cur(), S.tf) : []); ui(); setInterval(ui, 500); });
+load().then(() => { p2pEnsureId(); detectBrokerTz(); build(); updateTzOpt(); draw(); chart(cur() ? closed(cur(), S.tf) : []); p2pDraw(); ui(); setInterval(ui, 500); });

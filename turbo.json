@@ -1,12 +1,13 @@
 {
   "$schema": "https://turbo.build/schema.json",
-  "pipeline": {
+  "tasks": {
     "build": {
       "dependsOn": ["^build"],
-      "outputs": ["dist/**", ".next/**", "build/**", "apps/app/dist/**"]
+      "outputs": ["dist/**", ".expo/**", "build/**"]
     },
     "dev": {
-      "cache": false
+      "cache": false,
+      "persistent": true
     },
     "lint": {
       "outputs": []
@@ -15,6 +16,5 @@
       "outputs": ["dist/**", "*.zip"]
     }
   },
-  "globalEnv": ["EXPO_PUBLIC_API_URL"],
-  "globalProxy": ["/api"]
+  "globalEnv": ["EXPO_PUBLIC_API_URL"]
 }

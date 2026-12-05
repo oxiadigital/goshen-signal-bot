@@ -40,16 +40,17 @@ const TZ_OPTIONS = [
 export default function App() {
   const {
     lang, broker, pay, pair, tf, minq, gale, lead, skp, ind, stake, mult,
-    kz, auto, jr, feed, LV, loaded, src, tz,
+    kz, auto, jr, feed, LV, loaded, src, tz, useP2p,
     t, load, save, setPair, setTf, setPay, setGale, setLead, setStake,
     setMult, setAuto, setKz, setSkp, setInd, setMinq, setTz, setSrc,
-    setBroker, setLang, addJournal, clearJournal, setLV, addFeed,
+    setBroker, setLang, addJournal, clearJournal, setLV, addFeed, setUseP2p,
   } = useStore();
 
   const [tab, setTab] = useState('scan');
   const [scanning, setScanning] = useState(false);
   const [isReady, setIsReady] = useState(false);
   const [chartCandles, setChartCandles] = useState([]);
+  const [feedMeta, setFeedMeta] = useState(null);
 
   useEffect(() => {
     load().then(() => setIsReady(true));
@@ -67,9 +68,10 @@ export default function App() {
     if (scanning) return;
     setScanning(true);
     try {
-      const res = await api.candles(pair.replace('/', ''), tf, 300);
+      const res = await api.candles(pair.replace('/', ''), tf, 300, { p2p: useP2p, broker });
       const candles = Array.isArray(res.candles) ? res.candles : [];
       setChartCandles(candles);
+      setFeedMeta({ source: res.source, p2p: res.p2p, note: res.note });
       if (candles.length < 60) {
         Alert.alert('Not enough candles', 'Keep the app open to collect more data.');
         return;
@@ -100,7 +102,7 @@ export default function App() {
     } finally {
       setScanning(false);
     }
-  }, [scanning, pair, tf, lead, stepMs, gale, stake, mult, pay, setLV, addFeed, addJournal]);
+  }, [scanning, pair, tf, lead, stepMs, gale, stake, mult, pay, useP2p, broker, setLV, addFeed, addJournal]);
 
   const handleScanAll = () => {
     Alert.alert('Market scan', 'Scanning all pairs is available from the extension.', [
@@ -185,6 +187,15 @@ export default function App() {
               {LV?.mk ? (
                 <View style={styles.note}>
                   <Text style={styles.muted}>{LV.mk}</Text>
+                </View>
+              ) : null}
+              {feedMeta ? (
+                <View style={styles.note}>
+                  <Text style={[styles.muted, feedMeta.source === 'p2p' ? { color: COLORS.up } : null]}>
+                    {feedMeta.source === 'p2p'
+                      ? `Open Feed · ${feedMeta.p2p?.contributors || 0} peer(s) · ${feedMeta.p2p?.barCount || 0} shared candles · ${feedMeta.p2p?.tickCount || 0} live ticks`
+                      : feedMeta.note || 'Open Feed: no shared data yet (demo prices).'}
+                  </Text>
                 </View>
               ) : null}
             </View>
@@ -274,6 +285,14 @@ export default function App() {
               <OptionPicker value={src} options={SOURCE_OPTIONS} onChange={setSrc} style={styles.pickerWide} />
               <Text style={styles.label}>{t('tz')}</Text>
               <OptionPicker value={tz} options={TZ_OPTIONS} onChange={setTz} style={styles.pickerWide} />
+            </View>
+
+            <View style={styles.card}>
+              <Toggle label="Open Feed (peer-shared data)" value={useP2p} onChange={setUseP2p} />
+              <Text style={styles.muted}>
+                When on, candle scans include real broker data shared by Goshen extension users on the same broker.
+                Data is read-only for this app and expires automatically. Turn it off to use demo data only.
+              </Text>
             </View>
 
             <View style={styles.card}>

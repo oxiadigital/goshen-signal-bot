@@ -4,6 +4,10 @@
   "version": "1.0.0",
   "description": "Goshen Signal Bot monorepo: React Native + Expo consumer app, Node.js + Express API server, and Chrome Manifest V3 extension",
   "workspaces": ["apps/*", "packages/*"],
+  "packageManager": "npm@11.13.0",
+  "engines": {
+    "node": ">=20"
+  },
   "devDependencies": {
     "turbo": "latest"
   },
@@ -11,7 +15,7 @@
     "dev": "turbo run dev",
     "build": "turbo run build",
     "lint": "turbo run lint",
-    "extension:pack": "turbo run extension:pack --filter=extension",
+    "extension:pack": "turbo run extension:pack --filter=@goshen/extension",
     "extension:reload": "echo 'Reload the extension at chrome://extensions and reload the broker tab'"
   }
 }
