@@ -38,7 +38,7 @@ app.use((_req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', async () => {
-  console.log(`Server listening on port ${PORT}`);
+  console.log(`OPEN FEED is running on port ${PORT}`);
   if (db.configured()) {
     const ok = await db.init();
     if (ok) await p2p.hydrate();

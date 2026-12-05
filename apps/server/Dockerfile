@@ -30,7 +30,8 @@ USER appuser
 
 COPY --from=installer --chown=appuser:nodejs /app .
 
-# Match the port your server listens on (e.g., 3000, 5000, 8080)
-EXPOSE 3000
+# Match the port the server listens on by default (overridden by $PORT at runtime)
+ENV PORT=3001
+EXPOSE 3001
 
 CMD ["node", "apps/server/src/index.js"]
