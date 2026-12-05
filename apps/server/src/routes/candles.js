@@ -31,7 +31,7 @@ function demoCandles(limit, periodMs) {
 // GET /api/candles/:symbol?timeframe=1m&limit=60&broker=&p2p=1
 // With p2p=1 the peer-assisted Open Feed is blended in: real broker ticks
 // shared by opted-in extensions replace the simulated demo series.
-router.get('/:symbol', (req, res) => {
+router.get('/:symbol', async (req, res) => {
   const { symbol } = req.params;
   const { timeframe = '1m', limit = 60, broker = 'Pocket Option', p2p: p2pFlag } = req.query;
 
@@ -40,9 +40,10 @@ router.get('/:symbol', (req, res) => {
   const wantP2p = String(p2pFlag) === '1' || String(p2pFlag) === 'true';
 
   const p2pCandles = wantP2p
-    ? p2p.candlesFor({ broker, symbol, periodSec, limit: n })
+    ? await p2p.candlesFor({ broker, symbol, periodSec, limit: n })
     : [];
   const stats = p2p.status({ broker, symbol });
+  const persistent = p2p.persistent();
 
   if (p2pCandles.length >= 2) {
     return res.json({
@@ -51,7 +52,7 @@ router.get('/:symbol', (req, res) => {
       count: p2pCandles.length,
       candles: p2pCandles,
       source: 'p2p',
-      p2p: { contributors: stats.contributors, tickCount: stats.ticks, barCount: stats.bars, lastTs: stats.lastTs },
+      p2p: { contributors: stats.contributors, tickCount: stats.ticks, barCount: stats.bars, lastTs: stats.lastTs, persistent },
       note: `Open Feed: real broker candles shared by ${stats.contributors} Goshen peer${stats.contributors === 1 ? '' : 's'}.`,
     });
   }
@@ -64,7 +65,7 @@ router.get('/:symbol', (req, res) => {
     count: candles.length,
     candles,
     source: 'demo',
-    p2p: { contributors: stats.contributors, tickCount: stats.ticks, barCount: stats.bars, lastTs: stats.lastTs, requested: wantP2p },
+    p2p: { contributors: stats.contributors, tickCount: stats.ticks, barCount: stats.bars, lastTs: stats.lastTs, requested: wantP2p, persistent },
     note: wantP2p
       ? stats.contributors
         ? `Open Feed has ${stats.bars} shared candles and ${stats.ticks} live ticks; need more history. Showing demo data.`

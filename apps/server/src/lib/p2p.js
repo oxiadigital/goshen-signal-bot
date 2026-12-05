@@ -8,8 +8,11 @@
 // isolation is enforced by keying everything by (broker, symbol) so one
 // broker's quotes never mix with another's.
 
+const db = require('./db');
+
 const TICK_TTL_MS = 60 * 1000;             // live ticks only
-const BAR_TTL_MS = 12 * 60 * 60 * 1000;    // shared candle history
+const BAR_TTL_MS = 12 * 60 * 60 * 1000;    // in-memory hot cache for shared candle history
+const DB_CLEANUP_MS = 60 * 60 * 1000;      // prune expired rows from PostgreSQL hourly
 const RATE_WINDOW_MS = 60 * 1000;          // per-extension rate window
 const RATE_MAX_TICKS = 3000;               // ticks per extension per window
 const RATE_MAX_BARS = 12000;               // bars per extension per window
@@ -202,6 +205,8 @@ function ingestBars(body, nowMs = Date.now()) {
   let accepted = 0;
   const reasons = {};
   const reject = (r) => { reasons[r] = (reasons[r] || 0) + 1; };
+  const persist = [];
+  const nb = normBroker(broker);
 
   for (const bar of bars) {
     if (!bar || typeof bar !== 'object') { reject('BAD_BAR'); continue; }
@@ -231,8 +236,14 @@ function ingestBars(body, nowMs = Date.now()) {
       o: Number(bar.o), h: Number(bar.h), l: Number(bar.l), c: Number(bar.c),
       v: Math.max(0, Math.floor(Number(bar.v) || 0)), extId, recv: nowMs,
     });
+    persist.push({
+      broker: nb, symbol, period, t,
+      o: Number(bar.o), h: Number(bar.h), l: Number(bar.l), c: Number(bar.c),
+      v: Math.max(0, Math.floor(Number(bar.v) || 0)), extId,
+    });
     accepted++;
   }
+  if (persist.length) db.queueBars(persist);
   return { ok: true, accepted, rejected: bars.length - accepted, reasons };
 }
 
@@ -245,39 +256,64 @@ function pruneBars(m, nowMs) {
 
 // Merge shared OHLC bars with live tick buckets. Ticks win on overlap so the
 // open candle reflects the freshest peer quotes (same rule the extension uses).
-function candlesFor({ broker, symbol, periodSec = 60, limit = 300 }) {
+// Bars come from PostgreSQL when configured (deep history that survives
+// restarts), otherwise from the in-memory hot cache.
+function aggregate(out, bt, b) {
+  const cur = out.get(bt);
+  if (!cur) {
+    out.set(bt, { t: bt, o: b.o, h: b.h, l: b.l, c: b.c, v: b.v, src: 'bar' });
+  } else {
+    if (b.h > cur.h) cur.h = b.h;
+    if (b.l < cur.l) cur.l = b.l;
+    cur.c = b.c;
+    cur.v = (cur.v || 0) + b.v;
+    cur.src = 'bar';
+  }
+}
+
+async function candlesFor({ broker, symbol, periodSec = 60, limit = 300 }) {
   const p = Math.max(1, Math.floor(Number(periodSec) || 60));
   const out = new Map();
+  let usedDb = false;
 
-  // Use the richest stored bar period that cleanly divides the requested
-  // period (exact match wins), aggregating upward when the extension shared a
-  // finer period than the app asked for.
-  const prefix = normBroker(broker) + '|' + normSymbol(symbol) + '|';
-  let bestBp = 0;
-  for (const k of barStore.keys()) {
-    if (!k.startsWith(prefix)) continue;
-    const bp = Number(k.slice(prefix.length)) || 0;
-    if (bp <= 0 || bp > p || p % bp !== 0) continue;
-    if (bp > bestBp) bestBp = bp;
+  // Prefer the database: it keeps far more history than the 12h memory cache.
+  if (db.isReady()) {
+    try {
+      const nb = normBroker(broker);
+      const ns = normSymbol(symbol);
+      const periods = await db.periodsFor(nb, ns);
+      let bestBp = 0;
+      for (const bp of periods) {
+        if (bp > 0 && bp <= p && p % bp === 0 && bp > bestBp) bestBp = bp;
+      }
+      if (bestBp) {
+        const needRows = Math.max(1, limit) * Math.ceil(p / bestBp) + 5;
+        const sinceSec = Math.floor((Date.now() - db.retentionDays * 86400000) / 1000);
+        const rows = await db.queryBars({ broker: nb, symbol: ns, period: bestBp, needRows, sinceSec });
+        for (const b of rows) aggregate(out, Math.floor(b.t / p) * p, b);
+        if (rows.length) usedDb = true;
+      }
+    } catch (e) {
+      console.error('[p2p] db read failed, using memory:', e.message);
+    }
   }
 
-  if (bestBp) {
-    const bm = barStore.get(barKey(broker, symbol, bestBp));
-    if (bm) {
-      pruneBars(bm, Date.now());
-      const entries = [...bm.entries()].sort((a, x) => a[0] - x[0]);
-      for (const [t, b] of entries) {
-        const bt = Math.floor(t / p) * p;
-        const cur = out.get(bt);
-        if (!cur) {
-          out.set(bt, { t: bt, o: b.o, h: b.h, l: b.l, c: b.c, v: b.v, src: 'bar' });
-        } else {
-          if (b.h > cur.h) cur.h = b.h;
-          if (b.l < cur.l) cur.l = b.l;
-          cur.c = b.c;
-          cur.v = (cur.v || 0) + b.v;
-          cur.src = 'bar';
-        }
+  // Fallback: the in-memory store (also used when no database is configured).
+  if (!usedDb) {
+    const prefix = normBroker(broker) + '|' + normSymbol(symbol) + '|';
+    let bestBp = 0;
+    for (const k of barStore.keys()) {
+      if (!k.startsWith(prefix)) continue;
+      const bp = Number(k.slice(prefix.length)) || 0;
+      if (bp <= 0 || bp > p || p % bp !== 0) continue;
+      if (bp > bestBp) bestBp = bp;
+    }
+    if (bestBp) {
+      const bm = barStore.get(barKey(broker, symbol, bestBp));
+      if (bm) {
+        pruneBars(bm, Date.now());
+        const entries = [...bm.entries()].sort((a, x) => a[0] - x[0]);
+        for (const [t, b] of entries) aggregate(out, Math.floor(t / p) * p, b);
       }
     }
   }
@@ -447,6 +483,33 @@ function sweep(nowMs = Date.now()) {
     pruneCatalog(cm, nowMs);
     if (!cm.size) catalogStore.delete(broker);
   }
+  if (db.isReady() && nowMs - lastDbCleanup > DB_CLEANUP_MS) {
+    lastDbCleanup = nowMs;
+    db.cleanup();
+  }
+}
+
+let lastDbCleanup = 0;
+
+// Load the last 12h of persisted bars into the in-memory hot cache so pairs and
+// status are populated right after a restart (candlesFor reads the DB directly).
+function loadBarIntoMemory(r) {
+  const k = barKey(r.broker, r.symbol, r.period);
+  let m = barStore.get(k);
+  if (!m) {
+    m = new Map();
+    barStore.set(k, m);
+  }
+  m.set(r.t, { o: r.o, h: r.h, l: r.l, c: r.c, v: r.v, extId: r.extId || '', recv: Date.now() });
+}
+
+async function hydrate() {
+  try {
+    return await db.hydrateRecent(loadBarIntoMemory);
+  } catch (e) {
+    console.error('[p2p] hydrate failed:', e.message);
+    return 0;
+  }
 }
 
 const sweepTimer = setInterval(() => sweep(), 15 * 1000);
@@ -465,6 +528,8 @@ module.exports = {
   pairsFor,
   candlesFor,
   sweep,
+  hydrate,
+  persistent: () => db.isReady(),
   _store: store,
   _barStore: barStore,
   _catalogStore: catalogStore,

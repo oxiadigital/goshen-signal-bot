@@ -7,6 +7,8 @@ const morgan = require('morgan');
 const signalsRoutes = require('./routes/signals');
 const candlesRoutes = require('./routes/candles');
 const p2pRoutes = require('./routes/p2p');
+const db = require('./lib/db');
+const p2p = require('./lib/p2p');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -17,7 +19,7 @@ app.use(morgan('dev'));
 app.use(express.json({ limit: '1mb' }));
 
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', service: 'goshen-server', time: new Date().toISOString() });
+  res.json({ status: 'ok', service: 'goshen-server', persistent: p2p.persistent(), time: new Date().toISOString() });
 });
 
 app.use('/api/signals', signalsRoutes);
@@ -35,8 +37,14 @@ app.use((_req, res) => {
   res.status(404).json({ error: 'Not found' });
 });
 
-app.listen(PORT, '0.0.0.0', () => {
+app.listen(PORT, '0.0.0.0', async () => {
   console.log(`Server listening on port ${PORT}`);
+  if (db.configured()) {
+    const ok = await db.init();
+    if (ok) await p2p.hydrate();
+  } else {
+    console.log('No DATABASE_URL set: Open Feed uses the in-memory store (12h history, lost on restart).');
+  }
 });
 
 module.exports = app;
