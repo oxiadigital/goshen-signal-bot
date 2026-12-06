@@ -5,6 +5,32 @@ All notable changes to this extension are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [SemVer](https://semver.org/).
 Version numbers match `manifest.json` and `README.txt`.
 
+## [1.13.4] - 2026-12-06
+
+### Added
+- **Browser regression harness.** `tests/extension/browser.test.mjs` (run from the repo root with `npm run test:extension`) copies the extension to a temp dir, loads the real unpacked content script in Playwright Chromium, and drives `stepTrade` / `resolveAll` / `drawGD` / `autoTradeSignal` over CDP. 11 cases cover feed-health gating, the `pk` journal cap, the Gale card, and Market-scan entry + gale placement on a pair that is not on the chart. `AGENTS.md` now requires a `RESULT PASS` run before any fix is reported as done.
+
+### Fixed
+- **Auto trade placed nothing after v1.13.3 ("entry not placed — feed paused").** The stale-feed guard added in 1.13.3 required the **traded pair** to have ticked in the last 20 s. In multi-pair auto trade most cycles trade a pair the chart is not showing, so `AS[pair]` was always old and every entry/gale was skipped (`? 0` rows). Feed health is now "the broker socket ticked recently **or** this pair did": a live feed may trade any pair, while a genuinely paused feed is still refused.
+
+### Code changes
+```diff
++function feedLive(a) {                                           // broker feed is healthy if the socket or this pair ticked recently
++  const t = srv();
++  return t - lastMax <= 20000 || (!!a && t - (AS[a] || 0) <= 20000);
++}
+
+ // stepTrade(): use the shared feed-health check
+-  const live = now - (AS[b.a] || 0) <= 20000;
++  const live = feedLive(b.a);
+
+ // drawGD(): the card uses the same rule
++  const tick = AS[e.a] ? now - AS[e.a] : null, fed = feedLive(e.a);
+```
+New files:
+- `tests/extension/browser.test.mjs` - Playwright Chromium harness for the extension content script (11 cases).
+Root `package.json`: `"test:extension": "node tests/extension/browser.test.mjs"` and devDependency `playwright-core@1.65.2`.
+
 ## [1.13.3] - 2026-12-06
 
 ### Fixed

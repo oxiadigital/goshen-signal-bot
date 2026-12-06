@@ -9,12 +9,14 @@
     "node": ">=20"
   },
   "devDependencies": {
+    "playwright-core": "1.65.2",
     "turbo": "latest"
   },
   "scripts": {
     "dev": "turbo run dev",
     "build": "turbo run build",
     "lint": "turbo run lint",
+    "test:extension": "node tests/extension/browser.test.mjs",
     "extension:pack": "turbo run extension:pack --filter=@goshen/extension",
     "extension:reload": "echo 'Reload the extension at chrome://extensions and reload the broker tab'"
   }

@@ -536,7 +536,7 @@ function drawGD() {                                              // the gale cal
   if (e && jrClearedAt && (e.lg || 0) <= jrClearedAt) e = null;    // same filter as the Recent list
   card.hidden = !e; if (!e) return;
   const x = e.nx, label = (CAT[e.a] && CAT[e.a].label) || e.a;
-  const tick = AS[e.a] ? now - AS[e.a] : null, fed = tick != null && tick <= 20000;
+  const tick = AS[e.a] ? now - AS[e.a] : null, fed = feedLive(e.a);
   const smNote = (e.sm ? 1 : 0) !== (S.sg ? 1 : 0) ? ' · cycle armed with Smart gale ' + (e.sm ? 'ON' : 'OFF') : '';
   if (S.ab && ATRUN.stopped) { $('#gdv').innerHTML = `<b class=am>G${x.k} · stopped</b><br><small>${label} · ${ATRUN.why}</small>`; return; }
   if (!S.ab) { $('#gdv').innerHTML = `<b class=${x.d > 0 ? 'up' : 'dn'}>G${x.k} · ${x.d > 0 ? 'BUY' : 'SELL'} · ${x.s.toFixed(2)} · ${fm(x.ts)}</b><br><small>${label} · plan only (Auto trade off)${smNote}</small>`; return; }
@@ -778,10 +778,14 @@ function armPending(now) {
   });
   if (changed) save();
 }
+function feedLive(a) {                                           // broker feed is healthy if the socket or this pair ticked recently
+  const t = srv();
+  return t - lastMax <= 20000 || (!!a && t - (AS[a] || 0) <= 20000);
+}
 function stepTrade(b, now, primary) {
   if (b.st === 'armed') {
     const win = b.k > 0 ? 10000 : 2500;                           // a gale follows a loss, so it may be a few seconds late; the entry may not
-    const live = now - (AS[b.a] || 0) <= 20000;                    // the pair has a recent tick
+    const live = feedLive(b.a);                                    // the broker socket or this pair has recent data
     if (now >= b.tg && now < b.tg + win) {
       if (!live) {                                                 // never send an order on a stale feed: wait for a tick
         if (primary && b.k > 0) AT.msg = `waiting for live ticks (G${b.k})`;
