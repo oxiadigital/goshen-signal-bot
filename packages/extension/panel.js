@@ -2,7 +2,7 @@
    It sends broker orders only when Auto trade is enabled by the user (Signal tab, Add signal, or Auto trade signal). */
 var S = { asset: 'auto', tf: 1, lead: 1, gale: 0, stake: 1, mult: 2.2, pay: 92, minq: 'medium', auto: true, skp: false, min: false, ab: false, ac: false, slLoss: 0, slProfit: 0, maxTrade: 0, xst: true, x7: true, x20: false, sg: false, tz: 'auto', tab: 'sig', pos: null, shareP2p: false, p2pUrl: 'https://openfeed.oxia.digital', extId: '', jr: [] };
 var DB = {}, BARS = {}, AS = {}, CAT = {}, CATT = {}, off = 0, lastMax = 0, nT = 0, act = '', LV = null, lastB = -1, dirty = {}, sh = null, evs = new Set(), t0 = Date.now(), optKey = '', selLock = 0, sawChafor = false, swDone = false;
-var AT = { a: '', tf: 0, d: 0, k: 0, tg: 0, st: '', rf: 0, msg: '' }, ATQ = [], ATRUN = { base: 0, baseN: 0, stopped: false, why: '' }, SCAN = { on: false, q: [], i: 0, res: {}, ign: new Set(), wait: 0, round: 0, busy: false, hit: false }, tab = 'sig', tfSynced = false, mktSel = '', mktT = 0, mktTimer = null, mktNote = '', mktB = -1, jrClearedAt = 0;
+var AT = { a: '', tf: 0, d: 0, k: 0, tg: 0, st: '', rf: 0, msg: '' }, ATQ = [], ATRUN = { base: 0, baseN: 0, stopped: false, why: '' }, SCAN = { on: false, q: [], i: 0, res: {}, ign: new Set(), wait: 0, round: 0, busy: false, hit: false }, tab = 'sig', tfSynced = false, mktSel = '', mktT = 0, mktTimer = null, mktNote = '', mktB = -1, jrClearedAt = 0, atSig = '';
 var tzOffMin = null, tzIana = '', lastTzCheck = 0, histReq = {};
 var DBV = {}, BV = {}, CC = {}, rescanT = 0, tzTries = 0;          // candle-cache versions, debounced rescan timer, timezone-probe counter
 /* ---- Open Feed (peer-assisted sharing) ---- */
@@ -100,7 +100,8 @@ const be = () => (10000 / (100 + S.pay)).toFixed(1), sg = x => (x >= 0 ? '+' : '
 const mmss = q => String(Math.floor(q / 60)).padStart(2, '0') + ':' + String(q % 60).padStart(2, '0');
 const $ = s => sh.querySelector(s);
 const save = () => { try { chrome.storage.local.set({ gsb: S }); } catch (e) { } };
-const load = () => new Promise(r => { try { chrome.storage.local.get('gsb', o => { Object.assign(S, (o && o.gsb) || {}); if (!S.p2pMig) { if (!S.p2pUrl || S.p2pUrl === 'http://localhost:3001') S.p2pUrl = DEF_RELAY; S.p2pMig = true; } r(); }); } catch (e) { r(); } });
+const saveAT = () => { const sig = JSON.stringify([AT, ATQ]); if (sig === atSig) return; atSig = sig; try { chrome.storage.local.set({ gsbAT: AT, gsbATQ: ATQ }); } catch (e) { } };
+const load = () => new Promise(r => { try { chrome.storage.local.get(['gsb', 'gsbAT', 'gsbATQ'], o => { Object.assign(S, (o && o.gsb) || {}); if (!S.p2pMig) { if (!S.p2pUrl || S.p2pUrl === 'http://localhost:3001') S.p2pUrl = DEF_RELAY; S.p2pMig = true; } if (!S.pkMig) { (S.jr || []).forEach(e => { if (e && e.pk === 0 && !e.sent) e.pk = null; }); S.pkMig = true; save(); } if (S.ab) { if (o && o.gsbAT && typeof o.gsbAT === 'object' && typeof o.gsbAT.a === 'string' && o.gsbAT.st) AT = o.gsbAT; if (o && Array.isArray(o.gsbATQ)) ATQ = o.gsbATQ.filter(b => b && typeof b.a === 'string' && typeof b.tg === 'number' && b.st); } atSig = JSON.stringify([AT, ATQ]); r(); }); } catch (e) { r(); } });
 const beep = () => { try { const a = new AudioContext(), o = a.createOscillator(); o.connect(a.destination); o.frequency.value = 880; o.start(); o.stop(a.currentTime + .15); } catch (e) { } };
 
 /* ---------- Open Feed: peer-assisted sharing (opt-in, off by default) ---------- */
@@ -324,9 +325,9 @@ const closed = (a, tfm) => candles(a, tfm).filter(x => x.t + tfm * 60000 <= srv(
 
 /* ---------- journal: judged with the broker's own prices ---------- */
 function logSig(a, v, tg) {
-  const e = { a, tf: S.tf, d: v.d, tg, r: '', g: S.gale, st: S.stake, mu: S.mult, py: S.pay, q: v.q, lg: Date.now(), sm: S.sg ? 1 : 0, pk: 0 };
+  const e = { a, tf: S.tf, d: v.d, tg, r: '', g: S.gale, st: S.stake, mu: S.mult, py: S.pay, q: v.q, lg: Date.now(), sm: S.sg ? 1 : 0, pk: null };
   const i = S.jr.findIndex(x => x.a === a && x.tf === S.tf && x.tg === tg);
-  if (i < 0) S.jr.push(e); else if (!S.jr[i].r) S.jr[i] = { ...e, sent: !!S.jr[i].sent };
+  if (i < 0) S.jr.push(e); else if (!S.jr[i].r) { const o = S.jr[i]; S.jr[i] = { ...e, sent: !!o.sent, pk: o.pk, ev: o.ev, nx: o.nx, miss: o.miss, mr: o.mr, sk: o.sk }; }
   S.jr = S.jr.slice(-100); save();
 }
 function galeDecision(cs, dir, firstTs, ts) {                    // smart gale: cs = closed candles, firstTs = first entry candle, ts = the gale candle
@@ -342,6 +343,7 @@ function resolveAll() {
     if (e.r) return;
     const st = e.tf * 60000, key = e.a + '|' + e.tf;
     const cs = memo[key] || (memo[key] = closed(e.a, e.tf)), by = memo[key + 'm'] || (memo[key + 'm'] = Object.fromEntries(cs.map(x => [x.t, x])));
+    const cap = e.pk == null ? null : +e.pk;                       // highest level auto trade actually placed (null = journal-only simulation)
     let ts = e.tg, lost = 0, dir = e.d, first = 0; const ev = [];
     for (let k = 0; k <= e.g; k++) {
       if (k > 0) {                                                // the gale: same direction, or (smart gale) re-check the trend first
@@ -351,6 +353,7 @@ function resolveAll() {
         dir = dec.d;
         if (e.miss != null && k >= e.miss) { e.ev = ev; e.r = 'L'; e.pl = -+lost.toFixed(2); ch = 1; return; }   // this gale was never placed (window missed): close on the placed stakes only
       }
+      if (cap != null && k > cap) return;                         // unplaced level: keep e.nx for the card/AT, never judge the candle
       let n = by[ts];
       while (n && n.c === n.o) { ts += st; n = by[ts]; }          // flat candle = refund, try the next one
       if (!n) { if (k > 0 && e.nx) e.nx.ts = ts; if (now > e.tg + (e.g + 8) * st) { e.r = '?'; e.pl = 0; ch = 1; } return; }
@@ -370,7 +373,7 @@ function jrRow(e) {
     const dd = x.d || e.d, w = dd * (x.c - x.o) > 0, fl = k && dd !== e.d ? ' ↻ ' + (dd > 0 ? 'BUY' : 'SELL') : '';
     return `<div class=${w ? 'up' : 'dn'}>${fm(x.ts)} · ${k ? 'G' + k : 'Entry'}${fl} · ${x.o} → ${x.c} ${x.c > x.o ? '▲' : '▼'} ${w ? '✓' : '✗'}</div>`;
   }).join('');
-  return `<details><summary class=${c}>${fm(e.tg)} · ${e.a} · ${e.d > 0 ? 'BUY' : 'SELL'} · ${e.r || '…'}${e.pl != null && e.r ? ' ' + (e.pl > 0 ? '+' : '') + e.pl : ''}${e.miss != null ? ' · G' + e.miss + ' not placed (window missed)' : ''}</summary><div class=ev>${ev || 'waiting for the entry candle to close'}</div></details>`;
+  return `<details><summary class=${c}>${fm(e.tg)} · ${e.a} · ${e.d > 0 ? 'BUY' : 'SELL'} · ${e.r || '…'}${e.pl != null && e.r ? ' ' + (e.pl > 0 ? '+' : '') + e.pl : ''}${e.miss != null ? ' · G' + e.miss + ' not placed (' + (e.mr || 'window missed') + ')' : ''}</summary><div class=ev>${ev || 'waiting for the entry candle to close'}</div></details>`;
 }
 function dayKey(ms) {                                            // group saved journal by the broker account date
   const d = new Date(ms + tzMin(ms) * 60000);
@@ -515,16 +518,32 @@ function draw() {
   drawJBook(); drawGD();
   chart(cur() ? closed(cur(), S.tf) : []);
 }
-function drawGD() {                                              // the gale call for the newest losing entry (smart gale or plain)
+function drawGD() {                                              // the gale call for the live cycle (or the plan when auto trade is off)
   if (!sh) return;
-  const now = srv(); let b = null;
-  S.jr.forEach(e => { if (e.nx && now < e.nx.ts + e.tf * 60000 && (!b || e.nx.ts > b.nx.ts)) b = e; });
   const card = $('#gdc'); if (!card) return;
-  card.hidden = !b; if (!b) return;
-  const x = b.nx, label = (CAT[b.a] && CAT[b.a].label) || b.a;
-  const msg = !b.sm ? 'Gale in the same direction (smart gale is off).' : x.act === 'skip' ? 'Trend unclear: skip this gale (insurance). Do not double the stake.' : x.act === 'flip' ? 'Trend changed: rollover, gale in the opposite direction.' : 'Trend confirmed: gale in the same direction.';
+  const now = srv();
+  const live = S.ab ? (AT.st ? [AT] : []).concat(ATQ).filter(x => x && x.a && !x.done) : [];
+  const keys = new Set(live.map(x => x.a + '|' + x.tf + '|' + x.tg0));
+  let e = null;
+  S.jr.forEach(j => {
+    if (!j.nx || now >= j.nx.ts + j.tf * 60000) return;
+    if (j.nx.act !== 'skip') {
+      if (j.r || (j.ev || []).some(y => y.k === j.nx.k)) return;   // resolved or the candle was already judged
+      if (S.ab && !keys.has(j.a + '|' + j.tf + '|' + j.tg)) return; // auto trade on: only the live cycle
+    }
+    if (!e || j.nx.ts > e.nx.ts) e = j;
+  });
+  if (e && jrClearedAt && (e.lg || 0) <= jrClearedAt) e = null;    // same filter as the Recent list
+  card.hidden = !e; if (!e) return;
+  const x = e.nx, label = (CAT[e.a] && CAT[e.a].label) || e.a;
+  const tick = AS[e.a] ? now - AS[e.a] : null, fed = tick != null && tick <= 20000;
+  const smNote = (e.sm ? 1 : 0) !== (S.sg ? 1 : 0) ? ' · cycle armed with Smart gale ' + (e.sm ? 'ON' : 'OFF') : '';
+  if (S.ab && ATRUN.stopped) { $('#gdv').innerHTML = `<b class=am>G${x.k} · stopped</b><br><small>${label} · ${ATRUN.why}</small>`; return; }
+  if (!S.ab) { $('#gdv').innerHTML = `<b class=${x.d > 0 ? 'up' : 'dn'}>G${x.k} · ${x.d > 0 ? 'BUY' : 'SELL'} · ${x.s.toFixed(2)} · ${fm(x.ts)}</b><br><small>${label} · plan only (Auto trade off)${smNote}</small>`; return; }
+  if (!fed) { $('#gdv').innerHTML = `<b class=am>G${x.k} · NO ORDER</b><br><small>${label} · ${tick == null ? 'no ticks yet' : 'no live ticks — feed paused (' + Math.round(tick / 1000) + 's)'}. Not placed.</small>`; return; }
+  const msg = !e.sm ? 'Gale in the same direction (smart gale is off).' : x.act === 'skip' ? 'Trend unclear: skip this gale (insurance). Do not double the stake.' : x.act === 'flip' ? 'Trend changed: rollover, gale in the opposite direction.' : 'Trend confirmed: gale in the same direction.';
   $('#gdv').innerHTML = x.act === 'skip' ? `<b class=am>G${x.k} · 🛡 NO TRADE</b><br><small>${label} · ${msg}</small>` :
-    `<b class=${x.d > 0 ? 'up' : 'dn'}>G${x.k} · ${x.d > 0 ? 'BUY' : 'SELL'} · ${x.s.toFixed(2)} · ${fm(x.ts)}</b><br><small>${label} · ${msg}${b.sm ? ' · ' + x.conf + '/100' : ''}</small>`;
+    `<b class=${x.d > 0 ? 'up' : 'dn'}>G${x.k} · ${x.d > 0 ? 'BUY' : 'SELL'} · ${x.s.toFixed(2)} · ${fm(x.ts)}</b><br><small>${label} · ${msg}${smNote}</small>`;
 }
 function sigText(code, v, tg) {                                  // plain-text signal, used by the Signal and Market copy buttons
   const label = (((CAT[code] && CAT[code].label) || code) + '').replace(/\//g, '');
@@ -762,19 +781,29 @@ function armPending(now) {
 function stepTrade(b, now, primary) {
   if (b.st === 'armed') {
     const win = b.k > 0 ? 10000 : 2500;                           // a gale follows a loss, so it may be a few seconds late; the entry may not
+    const live = now - (AS[b.a] || 0) <= 20000;                    // the pair has a recent tick
     if (now >= b.tg && now < b.tg + win) {
+      if (!live) {                                                 // never send an order on a stale feed: wait for a tick
+        if (primary && b.k > 0) AT.msg = `waiting for live ticks (G${b.k})`;
+        return;
+      }
       const amount = b.stake * Math.pow(b.mult, b.k);
       placeOrder(b.a, b.d, amount);
       const je = S.jr.find(x => x.a === b.a && x.tf === b.tf && x.tg === b.tg0 && !x.r);
-      if (je) { je.sent = true; je.pk = b.k; save(); }
+      if (je) {
+        if (b.k === 0 && je.pk == null) { je.ev = []; je.nx = undefined; }   // first real order: drop any journal-only simulation
+        je.sent = true; je.pk = b.k; save();
+      }
       b.st = 'placed'; b.msg = `${b.d > 0 ? 'CALL' : 'PUT'} ${amount.toFixed(2)} @ ${fm(b.tg)}${b.k ? ' · gale ' + b.k : ''}`;
     } else if (now > b.tg + win + 5000) {
+      const stale = !live, label = (b.k ? 'G' + b.k : 'entry');
       const je = S.jr.find(x => x.a === b.a && x.tf === b.tf && x.tg === b.tg0 && !x.r);
       if (je) {
+        je.mr = stale ? 'feed paused' : 'window missed';
         if (b.k > 0) { je.miss = b.k; save(); resolveAll(); }       // a gale that was never placed: close it now so it stops blocking the pair
         else { je.sent = true; je.r = '?'; je.pl = 0; save(); }     // the entry itself was never placed: nothing was traded
       }
-      if (primary) { cycleDone(); AT.msg = 'missed the entry/gale window'; } else b.done = true;
+      if (primary) { cycleDone(); AT.msg = `${label} not placed — ${je && je.mr ? je.mr : (stale ? 'feed paused' : 'window missed')}`; } else b.done = true;
     }
     return;
   }
@@ -809,8 +838,8 @@ function stepTrade(b, now, primary) {
   }
 }
 function autoTrade() {                                           // place the entry at the scheduled candle, then gale on losses
-  if (!S.ab) { ATQ = []; if (AT.st) cycleDone(); ATRUN.stopped = false; ATRUN.why = ''; return; }
-  if (S.tf !== 1) { ATQ = []; if (AT.st) cycleDone(); AT.msg = '1-min only on this page'; return; }
+  if (!S.ab) { ATQ = []; if (AT.st) cycleDone(); ATRUN.stopped = false; ATRUN.why = ''; saveAT(); return; }
+  if (S.tf !== 1) { ATQ = []; if (AT.st) cycleDone(); AT.msg = '1-min only on this page'; saveAT(); return; }
   const now = srv();
   if (AT.st || ATQ.length) resolveAll();                         // resolve closed candles first so stepTrade reads the journal's gale decision
   if (atLimit()) {                                               // stop-on-loss / stop-on-profit reached
@@ -822,6 +851,7 @@ function autoTrade() {                                           // place the en
   }
   if (AT.st) stepTrade(AT, now, true);
   if (ATQ.length) { ATQ.forEach(b => stepTrade(b, now, false)); ATQ = ATQ.filter(b => !b.done); if (!AT.st && ATQ.length) AT = ATQ.shift(); }
+  saveAT();                                                      // persist the schedule so a reload or tab wake does not lose it
 }
 const payOk = c => !!(CAT[c] && CAT[c].pay >= (+S.pay || 0));
 function scanList() { return Object.keys(CAT).filter(payOk); }
@@ -1254,4 +1284,4 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
   if (S.pos) place(S.pos.x, S.pos.y); else placeDefault();
   setTab(S.tab || 'sig');
 }
-load().then(() => { p2pEnsureId(); detectBrokerTz(); if (S.ab) atSessionStart(); build(); updateTzOpt(); draw(); chart(cur() ? closed(cur(), S.tf) : []); p2pDraw(); ui(); setInterval(ui, 500); });
+load().then(() => { p2pEnsureId(); detectBrokerTz(); if (S.ab) atSessionStart(); build(); updateTzOpt(); draw(); chart(cur() ? closed(cur(), S.tf) : []); p2pDraw(); ui(); setInterval(ui, 500); const wake = () => { try { ui(); } catch (e) { } }; document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') wake(); }); window.addEventListener('focus', wake); window.addEventListener('pageshow', wake); });

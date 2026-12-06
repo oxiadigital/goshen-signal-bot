@@ -5,6 +5,63 @@ All notable changes to this extension are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [SemVer](https://semver.org/).
 Version numbers match `manifest.json` and `README.txt`.
 
+## [1.13.3] - 2026-12-06
+
+### Fixed
+- **Gale decision card promised a gale that was never placed.** `drawGD()` showed the journal's simulated `e.nx` even when no live auto-trade cycle existed, the entry was resolved/hidden, the pair had no live ticks, or a stop was latched. It now follows the live `AT`/`ATQ` cycle (multi-pair aware, pair label shown), hides resolved/hidden entries, and shows "NO ORDER — feed paused" or "plan only (Auto trade off)" instead of an actionable call.
+- **Journal outran the live trader and blocked real gales.** `resolveAll()` judged the whole gale chain from closed candles, including levels auto trade had not placed; `stepTrade()` then refused the order because the level was already in `e.ev`. `resolveAll()` now judges only levels actually placed (`e.pk`), computing `e.nx` for the next one without judging it. Journal-only entries (`pk == null`) keep the full simulation, so stats/Backtest are unchanged.
+- **An order could be sent on a paused feed.** `stepTrade()` now places only when the pair ticked within 20 s. If the window plus its 5 s grace ends with no tick, the gale is marked missed with `je.mr = 'feed paused'` and the status bar/card says so; the journal row reads "G1 not placed (feed paused)".
+- **"smart gale is off" while the checkbox was on.** The card now states when the running cycle was armed with a different Smart gale setting than the current checkbox (`cycle armed with Smart gale ON/OFF`), instead of implying the live setting.
+
+### Code changes
+```diff
+ // logSig(): record which level was really placed
+-  const e = { ..., sm: S.sg ? 1 : 0, pk: 0 };
++  const e = { ..., sm: S.sg ? 1 : 0, pk: null };
+-  if (i < 0) S.jr.push(e); else if (!S.jr[i].r) S.jr[i] = { ...e, sent: !!S.jr[i].sent };
++  if (i < 0) S.jr.push(e); else if (!S.jr[i].r) { const o = S.jr[i]; S.jr[i] = { ...e, sent: !!o.sent, pk: o.pk, ev: o.ev, nx: o.nx, miss: o.miss, mr: o.mr, sk: o.sk }; }
+
+ // resolveAll(): never judge a gale that was not placed
++  const cap = e.pk == null ? null : +e.pk;
++  // ... after e.nx / skip / miss handling:
++  if (cap != null && k > cap) return;
+
+ // stepTrade(): no order on a stale feed, and record why a gale was missed
++  const live = now - (AS[b.a] || 0) <= 20000;
++  if (!live) { if (primary && b.k > 0) AT.msg = `waiting for live ticks (G${b.k})`; return; }
++  if (b.k === 0 && je.pk == null) { je.ev = []; je.nx = undefined; }
++  je.mr = stale ? 'feed paused' : 'window missed';
+
+ // drawGD(): follow the live cycle, hide stale/resolved, show the pair and feed state
+```
+New files: none.
+
+## [1.13.2] - 2026-12-06
+
+### Fixed
+- **Auto trade lost its schedule across a reload or tab wake.** `AT`/`ATQ` lived only in memory, so reloading the extension or broker tab near a scheduled candle dropped the armed entry/gale and the order was never placed. The schedule is now persisted to `chrome.storage` (`gsbAT`/`gsbATQ`) whenever it changes and restored in `load()` when auto trade is on.
+- **Slow catch-up after a hidden/occluded tab.** Chrome throttles timers while a tab is hidden, so `ui()` could resume up to a minute after the tab was shown again and a window was already gone. `visibilitychange`, `focus` and `pageshow` now run `ui()` immediately, so a missed window is detected and resolved as soon as the tab is visible again.
+
+### Code changes
+```diff
++const saveAT = () => { const sig = JSON.stringify([AT, ATQ]); if (sig === atSig) return; atSig = sig; try { chrome.storage.local.set({ gsbAT: AT, gsbATQ: ATQ }); } catch (e) { } };
+-const load = () => new Promise(r => { try { chrome.storage.local.get('gsb', o => {
++const load = () => new Promise(r => { try { chrome.storage.local.get(['gsb', 'gsbAT', 'gsbATQ'], o => {
+   Object.assign(S, (o && o.gsb) || {});
++  if (S.ab) { if (o && o.gsbAT && typeof o.gsbAT === 'object' && typeof o.gsbAT.a === 'string' && o.gsbAT.st) AT = o.gsbAT; if (o && Array.isArray(o.gsbATQ)) ATQ = o.gsbATQ.filter(b => b && typeof b.a === 'string' && typeof b.tg === 'number' && b.st); }
++  atSig = JSON.stringify([AT, ATQ]);
+
+ // autoTrade(): persist the schedule
++  saveAT();
+
+ // init
++const wake = () => { try { ui(); } catch (e) { } };
++document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') wake(); });
++window.addEventListener('focus', wake);
++window.addEventListener('pageshow', wake);
+```
+New files: none.
+
 ## [1.13.1] - 2026-12-06
 
 ### Fixed
