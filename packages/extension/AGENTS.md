@@ -58,3 +58,24 @@ To support a new broker domain, add it to **both** `content_scripts[].matches` a
 - `tests/extension/` and the root `test:extension` script must stay outside both unpacked extension folders; `manifest.json` never references them.
 
 Manual smoke test still applies: load unpacked, open a broker tab, reload it, confirm panel shows ticks and a signal once 60 closed candles exist (seeded from the chart's bar history, or accumulated from ticks if the chart has no history), then use Backtest and the journal. Also check: the pair dropdown and Market scan both honour the payout setting (changing it drops stale rows) and clicking a pair moves the chart; Market scan fills rows without changing the chart; with Auto trade on a demo account, exactly one `openOrder` frame is sent at the entry candle from Signal tab, Add signal, and Auto trade signal.
+
+## Entry timing (v1.13.5+)
+
+The **Entry candle** setting (`S.lead` = 1 / 2 / 3) counts from the **scan time** (the moment the signal is detected), not from the signal candle.
+
+```js
+function entryTg(now) {                                           // the entry candle counts from the scan time: Next = the next opening
+  const st = (S.tf || 1) * 60000;
+  return (Math.floor(now / st) + (S.lead || 1)) * st;
+}
+```
+
+- `Next` → the next candle opening **after the scan**.
+- `2nd next` → the second opening after the scan.
+- `3rd next` → the third opening after the scan.
+- The order is sent **~1 s before** that opening (`ENTRY_PRE = 1000 ms`); the broker's 60 s option then expires ~1 s before the candle close. The journal still judges the candle open→close.
+- The old 20 s look-ahead (`while (tg < now + 20000)`) is removed; no scan ever skips the intended candle.
+- `S.lead = 1` (Next) is the default. The Settings description reads: *"Entry candle counts from the scan time: Next = the next candle opening, 2nd next = the second opening, 3rd next = the third opening. The order is sent about 1 s before that opening."*
+- **Backtest** uses `i + lead + 1` so its "Next" matches the live "next opening after the scan" (one candle later than the old simulation).
+
+When editing auto-trade timing, run `npm run test:extension` (cases F1–F4 specifically test the Market-scan entry + gale timing with the new rule).

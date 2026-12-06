@@ -426,6 +426,11 @@ function signalBlocked(a, tf, tg, now) {                           // one gale r
   if (AT.st && AT.a === a && AT.tf === tf && AT.tg !== tg && now < AT.tg + (AT.g + 3) * st) return true;
   return ATQ.some(b => b.a === a && b.tf === tf && b.tg !== tg && now < b.tg + (b.g + 3) * st);
 }
+const ENTRY_PRE = 1000, ENTRY_WIN = 5000;                          // entry: send 1 s before the opening, still valid 5 s after
+function entryTg(now) {                                           // the entry candle counts from the scan time: Next = the next opening
+  const st = (S.tf || 1) * 60000;
+  return (Math.floor(now / st) + (S.lead || 1)) * st;
+}
 function scan() {
   const a = cur(), st = S.tf * 60000, now = srv();
   lastB = Math.floor(now / st);
@@ -434,11 +439,11 @@ function scan() {
   resolveAll();
   const c = closed(a, S.tf);
   if (c.length < 60) { LV = { wait: c.length, a }; lastB = -1; reqHist(a); return draw(); }
-  const v = verdict(analyze(c)), last = c[c.length - 1];
-  let tg = last.t + S.lead * st; while (tg < now + 20000) tg += st;   // entry always ahead, at least 20 s to prepare
+  const v = verdict(analyze(c));
+  const tg = entryTg(now);                                          // next opening counted from the scan time, never the candle already open
   const stale = now - (AS[a] || 0) > 20000;
   const bz = signalBlocked(a, S.tf, tg, now);
-  LV = { a, v, tg, hz: Math.round((tg - last.t) / st), at: now, mk: stale ? 'No live ticks from the broker (market closed or feed paused). Signal not valid.' : bz ? 'A previous signal is still running (gale cycle): this one is skipped.' : '' };
+  LV = { a, v, tg, hz: S.lead || 1, at: now, mk: stale ? 'No live ticks from the broker (market closed or feed paused). Signal not valid.' : bz ? 'A previous signal is still running (gale cycle): this one is skipped.' : '' };
   if (v.d && !LV.mk) { logSig(a, v, tg); if (S.auto) beep(); }
   draw();
 }
@@ -448,9 +453,9 @@ function bt() {
   const vc = [], vd = i => vc[i] || (vc[i] = verdict(analyze(c.slice(Math.max(0, i - 199), i + 1))));   // each candle is analysed once, shared by every line
   const run = ([lead, sm]) => {
     let n = 0, e0 = 0, wg = 0, L = 0, net = 0, sk = 0;
-    for (let i = 60; i < c.length - lead; i++) {
+    for (let i = 60; i < c.length - lead - 1; i++) {                 // count from the scan time: the scan runs after the signal candle closes
       const v = vd(i); if (!v.d) continue;
-      let j = i + lead, lost = 0, res = null, used = i, dir = v.d, j0 = 0;
+      let j = i + lead + 1, lost = 0, res = null, used = i, dir = v.d, j0 = 0;
       for (let k = 0; k <= S.gale; k++) {
         if (k > 0 && sm) { const dc = smartGale(c.slice(Math.max(0, j - 200), j), dir, c.slice(Math.max(0, j0 - 200), j0)); if (dc.act === 'skip') { res = 's'; break; } dir = dc.d; }
         while (j < c.length && c[j].c === c[j].o) j++;
@@ -579,9 +584,7 @@ function copySig() {                                             // copy the dis
 function copyMkt(code, btn) {                                    // copy a market row's signal without opening the detail
   const r = SCAN.res[code];
   if (!r || !r.v || !r.v.d) return;
-  const st = S.tf * 60000, now = srv(), c = closed(code, S.tf);
-  const lastT = c.length ? c[c.length - 1].t : Math.floor(now / st) * st - st;
-  let tg = lastT + S.lead * st; while (tg < now + 20000) tg += st;
+  const tg = r.tg || entryTg(srv());
   copyText(sigText(code, r.v, tg), btn);
 }
 function chart(c) {                                              // candles + FVGs + EMA 9 (same drawing language as the app)
@@ -632,7 +635,7 @@ function ui() {
   if (LV && LV.v && LV.v.d && !LV.mk) {
     const l2 = LV.tg - s, side = LV.v.d > 0 ? 'BUY' : 'SELL';
     if (l2 > 0) { left = l2; lab = `Enter ${side} · ${fm(LV.tg)}`; cls = LV.v.d > 0 ? 'up' : 'dn'; }
-    else if (l2 > -10000) { left = 0; lab = `Enter ${side} now`; cls = LV.v.d > 0 ? 'up' : 'dn'; }
+    else if (l2 > -ENTRY_WIN) { left = 0; lab = `Enter ${side} now`; cls = LV.v.d > 0 ? 'up' : 'dn'; }
     else lab = 'Signal expired: wait for the next scan';
   }
   const q = Math.ceil(left / 1000), tot = (LV && LV.v && LV.tg - s > 0 && left < LV.tg - s + 1) ? Math.max(1000, LV.tg - LV.at) : st;
@@ -663,7 +666,11 @@ function ui() {
   else if (S.jr.some(e => !e.r) && s % st >= 1500 && s % st < 2500) { resolveAll(); draw(); }
   if (SCAN.hit && !SCAN.on && !SCAN.busy) {
     const mb = Math.floor(s / st);
-    if (mb !== mktB && s % st >= 1500) { mktB = mb; mktNote = ''; SCAN.res = {}; SCAN.on = true; SCAN.hit = false; SCAN.i = 0; SCAN.round++; drawMkt(); scanStep(); }   // drop last round's stale signals
+    if (mb !== mktB && s % st >= 1500) {
+      mktB = mb; mktNote = ''; SCAN.on = true; SCAN.hit = false; SCAN.i = 0; SCAN.round++;
+      SCAN.res = Object.fromEntries(Object.entries(SCAN.res).filter(([, r]) => r.tg && r.tg + ENTRY_WIN >= s));   // keep rows whose entry window is still open
+      drawMkt(); scanStep();
+    }
   }
   if (!tfSynced && document.querySelector('.items__link--chart-type')) { tfSynced = true; chartTf(S.tf); }
   p2pTick();
@@ -784,9 +791,10 @@ function feedLive(a) {                                           // broker feed 
 }
 function stepTrade(b, now, primary) {
   if (b.st === 'armed') {
-    const win = b.k > 0 ? 10000 : 2500;                           // a gale follows a loss, so it may be a few seconds late; the entry may not
+    const win = b.k > 0 ? 10000 : ENTRY_WIN;                       // entry may be a few seconds late, a gale follows a loss
+    const pre = b.k > 0 ? 0 : ENTRY_PRE;                           // the entry is sent just before the candle opens
     const live = feedLive(b.a);                                    // the broker socket or this pair has recent data
-    if (now >= b.tg && now < b.tg + win) {
+    if (now >= b.tg - pre && now < b.tg + win) {
       if (!live) {                                                 // never send an order on a stale feed: wait for a tick
         if (primary && b.k > 0) AT.msg = `waiting for live ticks (G${b.k})`;
         return;
@@ -878,10 +886,10 @@ function mktOpen(code) {                                         // detail stays
   if (mktTimer) { clearInterval(mktTimer); mktTimer = null; }
   mktSel = code; mktT = Date.now(); drawMkt();
   mktTimer = setInterval(() => {
-    const el = sh && sh.querySelector('.mktcd');
-    if (!(SCAN.on || SCAN.hit)) { if (el) el.textContent = 'Expired'; mktClose(); return; }
+    const el = sh && sh.querySelector('.mktcd'), r = SCAN.res[mktSel], now = srv();
+    if (!r || !r.tg || now > r.tg + ENTRY_WIN) { if (el) el.textContent = 'Expired'; mktClose(); return; }
     if (Date.now() - mktT >= 5000) { mktClose(); return; }
-    if (el) el.textContent = cdText();
+    if (el) { const left = Math.max(0, Math.ceil((r.tg - now) / 1000)); el.textContent = now < r.tg ? `Enter in ${left}s · ${fm(r.tg)}` : `Entering… · ${fm(r.tg)}`; }
   }, 250);
 }
 const keepSub = code => code === act || code === S.asset || AT.a === code || ATQ.some(b => b.a === code) || S.jr.some(e => !e.r && e.a === code);
@@ -905,13 +913,11 @@ function mktAct(kind, code) {                                    // inline row a
     else mktNote = `Ignored ${label}`;
     drawMkt(); draw(); if (SCAN.on && !SCAN.busy) scanStep(); return;
   }
-  if (!SCAN.on) return;
   const r = SCAN.res[code];
   if (!payOk(code) || !r || !r.v || !r.v.d) return;
+  const now = srv(), tg = r.tg || entryTg(now);
+  if (now > tg + ENTRY_WIN) { mktNote = `${(CAT[code] || {}).label || code} signal expired`; mktSel = ''; drawMkt(); return; }
   resolveAll();
-  const st = S.tf * 60000, now = srv(), c = closed(code, S.tf);
-  const lastT = c.length ? c[c.length - 1].t : (Math.floor(now / st) * st - st);
-  let tg = lastT + S.lead * st; while (tg < now + 20000) tg += st;
   const v = r.v;
   if (signalBlocked(code, S.tf, tg, now)) {
     mktNote = `${CAT[code].label} skipped: gale cycle still running`;
@@ -919,8 +925,8 @@ function mktAct(kind, code) {                                    // inline row a
   }
   logSig(code, v, tg);
   S.asset = code; swDone = true; save();
-  lastB = Math.floor(now / st);
-  LV = { a: code, v, tg, hz: Math.round((tg - lastT) / st), at: now, mk: '' };
+  lastB = Math.floor(now / (S.tf * 60000));
+  LV = { a: code, v, tg, hz: S.lead || 1, at: now, mk: '' };
   mktSel = '';
   let atTxt = '';
   if (S.ab) {
@@ -930,18 +936,23 @@ function mktAct(kind, code) {                                    // inline row a
   mktNote = `Added ${CAT[code].label} ${v.d > 0 ? 'BUY' : 'SELL'} @ ${fm(tg)} to journal${atTxt}`;
   draw(); drawMkt();
   switchAsset(code, true);
-  if (c.length < 90) reqHist(code, true);
+  if (closed(code, S.tf).length < 90) reqHist(code, true);
 }
 function autoTradeSignal(code, sc) {                                    // Auto trade signal: log every market signal like "Add signal", but without moving the chart
   if (!S.ac || !sc || !sc.v || !sc.v.d || SCAN.ign.has(code)) return false;
   if (!payOk(code)) return false;
-  const st = S.tf * 60000, now = srv(), c = closed(code, S.tf);
-  const lastT = c.length ? c[c.length - 1].t : Math.floor(now / st) * st - st;
-  let tg = lastT + S.lead * st; while (tg < now + 20000) tg += st;
+  const now = srv(), tg = sc.tg || entryTg(now);
   if (signalBlocked(code, S.tf, tg, now)) { sc.blk = 1; return false; }   // tell the list this signal was skipped, so it is not mistaken for an unplaced trade
   logSig(code, sc.v, tg);
   if (S.ab && S.tf === 1) armTrade(code, sc.v.d, tg);
   return true;
+}
+const SCAN_BATCH = 8;                                             // fetch several pair histories at once so a round finishes inside one candle
+function scanScore(code, tg) {
+  if (SCAN.ign.has(code)) return;
+  const r = SCAN.res[code] = scorePair(closed(code, S.tf));
+  r.tg = tg;                                                      // the entry candle is fixed at the scan time, regardless of when the response lands
+  autoTradeSignal(code, r);
 }
 function scanStep() {
   if (!SCAN.on || SCAN.busy) return;
@@ -950,37 +961,30 @@ function scanStep() {
   if (SCAN.i >= SCAN.q.length) {
     SCAN.hit = true; SCAN.on = false; SCAN.i = 0; SCAN.q = []; mktB = Math.floor(srv() / (S.tf * 60000)); drawMkt(); return;  // wait for next candle before rescanning
   }
-  const code = SCAN.q[SCAN.i];
-  if (SCAN.ign.has(code)) { SCAN.i++; drawMkt(); setTimeout(scanStep, 60); return; }
-  const c = closed(code, S.tf);
-  if (c.length >= 60) {
-    SCAN.res[code] = scorePair(c);
-    autoTradeSignal(code, SCAN.res[code]);
-    SCAN.i++; drawMkt(); setTimeout(scanStep, 120); return;
+  const now = srv(), tg = entryTg(now), batch = [], need = [];
+  while (SCAN.i < SCAN.q.length && batch.length < SCAN_BATCH) {
+    const code = SCAN.q[SCAN.i++];
+    if (!SCAN.ign.has(code)) batch.push(code);
   }
+  if (!batch.length) { drawMkt(); setTimeout(scanStep, 60); return; }
+  batch.forEach(code => { if (closed(code, S.tf).length >= 60) scanScore(code, tg); else need.push(code); });
+  if (!need.length) { drawMkt(); setTimeout(scanStep, 60); return; }
   SCAN.busy = true;
-  const finish = () => {
-    const c2 = closed(code, S.tf);
-    if (!SCAN.ign.has(code)) { SCAN.res[code] = scorePair(c2); autoTradeSignal(code, SCAN.res[code]); }
-    if (!keepSub(code)) { try { window.postMessage({ gsbCmd: 'unscan', code }, '*'); } catch (e) { } }
-    SCAN.busy = false; SCAN.i++; drawMkt(); setTimeout(scanStep, 150);
-  };
-  if (keepSub(code)) {
-    reqHist(code, true);
-  } else {
-    const { mn, mx } = barBounds(code), nowSec = Math.floor(srv() / 1000);
-    const time = mn > 0 && nowSec - mx <= 600 ? mn : nowSec;
-    try { window.postMessage({ gsbCmd: 'scan', code, time, offset: histOff(), index: Date.now() }, '*'); } catch (e) { }
-  }
-  setTimeout(() => {
-    const c2 = closed(code, S.tf), { mn } = barBounds(code);
-    if (c2.length < 60 && mn > 0 && !SCAN.ign.has(code)) {
-      try { window.postMessage({ gsbCmd: 'hist', code, time: mn, offset: histOff(), index: Date.now() }, '*'); } catch (e) { }
-      setTimeout(finish, 1100);
-      return;
+  need.forEach(code => {                                          // subscribe + load history in parallel (batch), score them together
+    if (keepSub(code)) reqHist(code, true);
+    else {
+      const { mn, mx } = barBounds(code), nowSec = Math.floor(now / 1000);
+      const time = mn > 0 && nowSec - mx <= 600 ? mn : nowSec;
+      try { window.postMessage({ gsbCmd: 'scan', code, time, offset: histOff(), index: Date.now() }, '*'); } catch (e) { }
     }
-    finish();
-  }, 1400);
+  });
+  setTimeout(() => {
+    need.forEach(code => {
+      scanScore(code, tg);
+      if (!keepSub(code)) { try { window.postMessage({ gsbCmd: 'unscan', code }, '*'); } catch (e) { } }
+    });
+    SCAN.busy = false; drawMkt(); setTimeout(scanStep, 80);
+  }, 1600);
 }
 function drawMkt() {
   if (!sh) return;
@@ -995,9 +999,12 @@ function drawMkt() {
   if (msd) msd.hidden = !scanning;
   if (mx) mx.disabled = !scanning;
   $('#mi').textContent = `${rows.length} scanned · ${SCAN.round} rounds · ${sig} signals · ${SCAN.busy ? 'fetching…' : SCAN.on ? 'scanning…' : SCAN.hit ? (sig ? 'stopped · signals' : 'waiting next candle') : 'idle'}` + (mktNote ? ' · ' + mktNote : '');
-  const cd = cdText(), exp = !SCAN.on;                             // rows are only actionable while a round is running; while waiting for the next candle they are expired and Add is disabled
+  const now = srv();                                                // each signal has its own entry candle; Expired only after its window
   $('#ml').innerHTML = rows.slice(0, 40).map(r => {
     const cm = CAT[r.c] || { label: r.c, pay: 0 }, v = r.v, open = !!(r.c === mktSel && v && v.d);
+    const exp = !v || !r.tg || now > r.tg + ENTRY_WIN;
+    const left = r.tg ? Math.max(0, Math.ceil((r.tg - now) / 1000)) : 0;
+    const cd = !v ? '' : exp ? 'Expired' : now < r.tg ? `Enter in ${left}s · ${fm(r.tg)}` : `Entering… · ${fm(r.tg)}`;
     const cls = 'mktrow' + (v && v.d ? (v.d > 0 ? ' up' : ' dn') : '') + (open ? ' on' : '') + (exp ? ' expired' : '');
     const sma = r.sma !== undefined ? r.sma.toFixed(4) : '—';
     const stoch = typeof r.stoch === 'number' ? r.stoch.toFixed(1) : '—';
@@ -1010,7 +1017,7 @@ function drawMkt() {
     const mcp = v && v.d ? `<button class=mcopy data-a=cp data-c="${r.c}" title="Copy signal"><svg class=ic><use href="#i-copy"/></svg></button>` : '';
     const line = `<div class=mktline><span>${cm.label} · ${cm.pay}% · ${r.n} bars · ${v ? (v.d ? (v.d > 0 ? 'BUY' : 'SELL') : 'no') + ' · ' + v.conf : '…'}${r.blk && v && v.d ? ' · skipped (gale running)' : ''}</span>${mcp}</div>`;
     const detailLine = detailLabels ? `<div class=mktdetail>${detailLabels}</div>` : '';
-    const act = open ? `<div class=mktact><div class=mktmeta><span class=mktsc>Score ${v.conf}</span><span class="mktcd${exp ? ' expired' : ''}">${exp ? 'Expired' : cd}</span></div><div class=mktbtns><button class=go data-a=add data-c="${r.c}"${exp ? ' disabled' : ''}>Add signal</button><button class=solid data-a=ign data-c="${r.c}">Ignore</button></div></div>` : '';
+    const act = open ? `<div class=mktact><div class=mktmeta><span class=mktsc>Score ${v.conf}</span><span class="mktcd${exp ? ' expired' : ''}">${cd}</span></div><div class=mktbtns><button class=go data-a=add data-c="${r.c}"${exp ? ' disabled' : ''}>Add signal</button><button class=solid data-a=ign data-c="${r.c}">Ignore</button></div></div>` : '';
     return `<div class="${cls}" data-c="${r.c}">${line}${detailLine}${act}</div>`;
   }).join('');
 }
@@ -1157,6 +1164,7 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
  </div>
  <div class=card><h3>Entry and gale</h3>
   <div class=set><span>Entry candle</span><select data-k=lead><option value=1>Next</option><option value=2>2nd next</option><option value=3>3rd next</option></select></div>
+  <div class=m>Entry candle counts from the scan time: Next = the next candle opening, 2nd next = the second opening, 3rd next = the third opening. The order is sent about 1 s before that opening.</div>
   <div class=set><span>Gale</span><select data-k=gale><option value=0>Off</option><option value=1>1st gale</option><option value=2>2nd gale</option></select></div>
   <div class=set><span>Stake</span><input data-k=stake type=number step=0.01 min=0.01></div>
   <div class=set><span>Multiplier</span><input data-k=mult type=number step=0.1 min=1 max=5></div>

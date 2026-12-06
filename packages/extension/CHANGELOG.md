@@ -1,11 +1,62 @@
-# Changelog
+## [1.13.5] - 2026-12-06
 
-All notable changes to this extension are documented here.
+### Added
+- **Entry timing from scan time.** The "Entry candle" setting (Next / 2nd next / 3rd next) now counts from the scan time: the order is sent ~1 s before that candle's opening, regardless of which candle was the signal. This removes the extra-minute delay that late-scanned Market pairs suffered when the old 20 s look-ahead pushed them to the following boundary.
+- **Batched Market scan.** The scanner now fetches up to 8 pair histories in parallel and scores them in a single 1.6 s wait, so a full round finishes inside one candle instead of spilling into the next minute.
+- **Per-row Market list actionability.** Rows show their own "Enter at hh:mm (in Ns)" countdown; "Expired" and "Add disabled" apply only after the row's own entry window closes (5 s after the entry candle opens), not when the scan round stops. Manual Add works while the window is open, even after the round stops.
 
-Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [SemVer](https://semver.org/).
-Version numbers match `manifest.json` and `README.txt`.
+### Fixed
+- **Auto trade was one minute late for late-scanned pairs.** The old `while (tg < now + 20000) tg += st` forced every scan within 20 s of a boundary to the following candle. Late Market pairs (scanned after ~:40 in the minute) got pushed to the *following* boundary. Now `tg = (floor(now/st) + lead) * st` targets the `lead`-th opening after the scan, never skipping the intended candle.
+- **Signal tab "Expired" flashed instantly.** The countdown now stays positive ("Enter …") until the entry window closes.
+- **Market list "Expired" cleared actionable rows.** Rows stay actionable for their own 5 s entry window; a new round only clears rows whose window has already closed.
+- **Backtest alignment.** The Backtest now enters `signalCandle + lead + 1` so its "Next" matches the live "next opening after the scan time" (one candle later than the old simulation), keeping stats comparable.
 
-## [1.13.4] - 2026-12-06
+### Code changes
+```diff
++const ENTRY_PRE = 1000, ENTRY_WIN = 5000;                          // entry: send 1 s before the opening, still valid 5 s after
++function entryTg(now) {                                           // the entry candle counts from the scan time: Next = the next opening
++  const st = (S.tf || 1) * 60000;
++  return (Math.floor(now / st) + (S.lead || 1)) * st;
++}
+ 
+  // scan(): entry candle counted from the scan time
+- let tg = last.t + S.lead * st; while (tg < now + 20000) tg += st;
++ const tg = entryTg(now);
+
+  // copyMkt(), mktAct(), autoTradeSignal(): use the stored r.tg / sc.tg, no 20 s buffer
+
+  // stepTrade(): entry window starts 1 s before the open
+  const win = b.k > 0 ? 10000 : ENTRY_WIN;
+  const pre = b.k > 0 ? 0 : ENTRY_PRE;
+- if (now >= b.tg && now < b.tg + win) ...
++ if (now >= b.tg - pre && now < b.tg + win) ...
+
+  // drawMkt(): per-row expiry from r.tg, not SCAN.on
+  const exp = !v || !r.tg || now > r.tg + ENTRY_WIN;
+  const cd = ... `Enter in ${left}s · ${fm(r.tg)}` ...
+
+  // mktOpen(): per-row countdown to r.tg; no SCAN.on gate
+
+  // scanStep(): batch up to 8 pairs, score cached instantly, wait 1.6 s once for the rest
+  const SCAN_BATCH = 8;
+  // ... batch scoring with shared tg = entryTg(now) ...
+
+  // bt(): entry candle shifted by +1 to match live "next from scan time"
+- for (let i = 60; i < c.length - lead; i++) { let j = i + lead; ... }
++ for (let i = 60; i < c.length - lead - 1; i++) { let j = i + lead + 1; ... }
+
+  // Settings: Entry candle description updated
+```
+
+New files:
+- None (tests updated in place: `tests/extension/browser.test.mjs`).
+
+### Docs
+- `AGENTS.md`: added entry-timing note; clarified `entryTg()` rule and the `S.lead` setting meaning.
+- `manifest.json` / `package.json` / `README.txt` bumped to **1.13.5**.
+
+---
+
 
 ### Added
 - **Browser regression harness.** `tests/extension/browser.test.mjs` (run from the repo root with `npm run test:extension`) copies the extension to a temp dir, loads the real unpacked content script in Playwright Chromium, and drives `stepTrade` / `resolveAll` / `drawGD` / `autoTradeSignal` over CDP. 11 cases cover feed-health gating, the `pk` journal cap, the Gale card, and Market-scan entry + gale placement on a pair that is not on the chart. `AGENTS.md` now requires a `RESULT PASS` run before any fix is reported as done.

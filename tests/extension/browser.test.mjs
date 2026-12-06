@@ -285,21 +285,29 @@ try {
     const dbg = { ab: S.ab, tf: S.tf, stopped: ATRUN.stopped, max: S.maxTrade, at: JSON.parse(JSON.stringify(AT)), atq: ATQ.length, jr: S.jr.length };
     const e = S.jr[S.jr.length - 1], tg = e && e.tg;
     const chartSame = S.asset === 'EURUSD_otc' && act === 'EURUSD_otc';
+    
+    // Build BARS for the entry candle (tg) and the next candle (gale)
     const m = new Map();
-    m.set(tg / 1000, [110, 110.6, 109.4, 109.6]);
-    m.set((tg + 60000) / 1000, [109, 109.4, 108.2, 108.4]);
+    m.set(tg / 1000, [110, 110.6, 109.4, 109.6]);      // entry candle
+    m.set((tg + 60000) / 1000, [109, 109.4, 108.2, 108.4]); // gale candle
     BARS['USDJPY_otc'] = { p: 60, m: m }; BV['USDJPY_otc'] = (BV['USDJPY_otc'] || 0) + 1; CC = {};
-    off = (tg + 500) - Date.now();
+    
+    // Advance to just before the entry candle opens (within the placement window)
+    off = (tg - 500) - Date.now();
     lastMax = srv() - 500;                                       // the socket is alive (the chart pair ticks)
     AS['USDJPY_otc'] = srv() - 90000;                            // the scanned pair itself is stale
     stepTrade(AT, srv(), true);
     const entryOrders = globalThis.__orders.slice(), entryPk = S.jr[0].pk;
+    
+    // Advance to after the entry candle closes (loss)
     off = (tg + 61000) - Date.now();
     lastMax = srv() - 500;
     resolveAll();
     stepTrade(AT, srv(), true);
     const afterLoss = { k: AT.k, st: AT.st, tg: AT.tg };
-    off = (tg + 60500) - Date.now();
+    
+    // Advance to just before the gale candle opens (within gale placement window)
+    off = (AT.tg + 500) - Date.now();
     lastMax = srv() - 500;
     AS['USDJPY_otc'] = srv() - 90000;
     globalThis.__orders = [];
