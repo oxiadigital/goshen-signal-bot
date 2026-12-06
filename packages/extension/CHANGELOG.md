@@ -5,6 +5,208 @@ All notable changes to this extension are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [SemVer](https://semver.org/).
 Version numbers match `manifest.json` and `README.txt`.
 
+## [1.13.1] - 2026-12-06
+
+### Fixed
+- **Auto trade resumed only "after a while" following a missed gale window.** `stepTrade()` recorded `je.miss` but left the journal entry unresolved, so `signalBlocked()` kept treating the missed cycle as still running and skipped that pair's signals for up to `(gale + 3)` minutes. The miss now calls `resolveAll()` immediately, closing the entry as the loss on the stakes actually placed; the next window trades normally.
+- **A placed trade could wedge the queue forever.** If the closed candle for a placed order never showed up in `closed()`, `stepTrade()` returned without advancing `AT`, so no new trade could arm. It now gives up after the candle's close + 20 s, marks the entry `?` and moves on.
+- A missed **entry** (not only a gale) is now marked `sent` / `? 0` instead of being re-armed repeatedly until the 60 s cutoff.
+
+### Code changes
+```diff
+ // stepTrade(): missed window
+-      if (je && b.k > 0) { je.miss = b.k; save(); }
++      if (je) {
++        if (b.k > 0) { je.miss = b.k; save(); resolveAll(); }
++        else { je.sent = true; je.r = '?'; je.pl = 0; save(); }
++      }
+
+ // stepTrade(): placed but the candle is missing
+-    const cs = closed(b.a, b.tf), c = cs.find(x => x.t === b.tg);
+-    if (!c) return;
++    const cs = closed(b.a, b.tf), c = cs.find(x => x.t === b.tg);
++    if (!c) {
++      if (now > b.tg + b.tf * 60000 + 20000) {
++        const je = S.jr.find(x => x.a === b.a && x.tf === b.tf && x.tg === b.tg0 && !x.r);
++        if (je) { je.r = '?'; je.pl = 0; save(); }
++        if (primary) { cycleDone(); AT.msg = 'no candle for the placed trade · continuing'; } else b.done = true;
++      }
++      return;
++    }
+```
+New files: none.
+
+## [1.13.0] - 2026-12-05
+
+### Changed
+- **Open Feed relay default is now the hosted relay** `https://openfeed.oxia.digital` (was `http://localhost:3001`). A bare host typed in the Relay URL field is normalised to `https://…`, trailing slashes are stripped, and an empty value falls back to the default. A stored value of the old default (`http://localhost:3001`) is migrated to the new one on load.
+- **Default trading settings**: Entry candle `S.lead` is now `1` (next candle), Gale `S.gale` is `0` (off) and Skip gale `S.skp` is `false` (off). These are defaults only; an existing saved `S` still overrides them.
+- **Auto-trade limit labels** no longer carry the `(0 = n/a)` suffix — the description already explains that `0` disables the limit.
+
+### Fixed
+- **Open Feed shared 0 live ticks.** The panel now extracts ticks from more broker shapes and, when the broker stops streaming ticks, shares the latest bar close as a fresh tick so peers keep a live price. The Open Feed line also shows `N seen` (ticks parsed) and any relay `accepted / rejected (reasons)` so the cause is visible.
+
+### Code changes
+```diff
+-var S = { ..., lead: 2, gale: 2, ..., skp: true, ..., p2pUrl: '', ... };
++var S = { ..., lead: 1, gale: 0, ..., skp: false, ..., p2pUrl: 'https://openfeed.oxia.digital', ... };
+
++const DEF_RELAY = 'https://openfeed.oxia.digital';
++const p2pNorm = u => { let s = (u == null ? '' : String(u)).trim().replace(/\/+$/, ''); if (!s) return DEF_RELAY; if (!/^https?:\/\//i.test(s)) s = 'https://' + s.replace(/^\/+/, ''); return s; };
++const p2pBase = () => p2pNorm(S.p2pUrl);
+-const p2pBase = () => ((S.p2pUrl || 'http://localhost:3001') + '').trim().replace(/\/+$/, '');
+
+-Object.assign(S, (o && o.gsb) || {});
++Object.assign(S, (o && o.gsb) || {}); if (!S.p2pMig) { if (!S.p2pUrl || S.p2pUrl === 'http://localhost:3001') S.p2pUrl = DEF_RELAY; S.p2pMig = true; }
+
++function p2pShareBarTick() {                                    // fallback: keep a fresh tick flowing from the latest bar when live ticks are absent
++  if (!S.shareP2p || !S.extId) return;
++  const a = cur(); if (!a) return;
++  const now = srv(); if (now - p2pBarTickAt < 3000) return; p2pBarTickAt = now;
++  if (now - (AS[a] || 0) < 4000) return;
++  const B = BARS[a]; if (!B || !B.m.size) return;
++  const ks = [...B.m.keys()].sort((x, y) => x - y), sec = ks[ks.length - 1], nowS = Math.floor(now / 1000);
++  if (!sec || nowS - sec > 180) return;
++  const b = B.m.get(sec); if (!b || !(b[3] > 0)) return;
++  if (P2POUT.length < 500) P2POUT.push({ symbol: a, ts: nowS, price: b[3] });
++}
+-function p2pTick() { if (!S.shareP2p) return; p2pFlushTicks(); p2pShareBars(); p2pShareCatalog(); p2pPull(); }
++function p2pTick() { if (!S.shareP2p) return; p2pFlushTicks(); p2pShareBars(); p2pShareBarTick(); p2pShareCatalog(); p2pPull(); }
+
+ // walk(): extra tick shapes + numeric-string coercion
+-    if (j.length === 3 && typeof j[0] === 'string' && typeof j[1] === 'number' && typeof j[2] === 'number') return tick(j[0], j[1], j[2]);
++    if (j.length === 3 && typeof j[0] === 'string' && isFinite(+j[1]) && isFinite(+j[2])) return tick(j[0], +j[1], +j[2]);
+-      j.history.forEach(h => Array.isArray(h) && typeof h[0] === 'number' && typeof h[1] === 'number' && tick(j.asset, h[0], h[1]));
++      j.history.forEach(h => Array.isArray(h) && isFinite(+h[0]) && isFinite(+h[1]) && tick(j.asset, +h[0], +h[1]));
++    if (typeof j.asset === 'string' && Array.isArray(j.data) && j.data[0] && typeof j.data[0].close !== 'number' && Array.isArray(j.data[0]) && isFinite(+j.data[0][0]) && isFinite(+j.data[0][1])) {
++      j.data.forEach(h => Array.isArray(h) && isFinite(+h[0]) && isFinite(+h[1]) && tick(j.asset, +h[0], +h[1]));
++    }
++    if (typeof j.asset === 'string') {
++      for (const k of ['ticks', 'stream', 'quotes', 'prices', 'values']) {
++        if (Array.isArray(j[k])) j[k].forEach(h => Array.isArray(h) && isFinite(+h[0]) && isFinite(+h[1]) && tick(j.asset, +h[0], +h[1]));
++      }
++      if (isFinite(+j.time) && isFinite(+j.price)) tick(j.asset, +j.time, +j.price);
++    }
++    if (typeof j.active === 'string' && isFinite(+j.time) && isFinite(+j.price)) tick(j.active, +j.time, +j.price);
++    if (typeof j.asset !== 'string') {
++      for (const k of Object.keys(j)) {
++        const v = j[k];
++        if (k.length <= 20 && Array.isArray(v) && v.length && Array.isArray(v[0]) && v[0].length === 2 && isFinite(+v[0][0]) && isFinite(+v[0][1])) v.forEach(h => Array.isArray(h) && h.length === 2 && isFinite(+h[0]) && isFinite(+h[1]) && tick(k, +h[0], +h[1]));
++      }
++    }
+
+ // relay diagnostics
+-    .then(r => { if (r && typeof r.accepted === 'number') p2pSent += r.accepted; else if (r && r.error) p2pNote = 'relay: ' + r.error; })
++    .then(r => {
++      if (r && typeof r.accepted === 'number') {
++        p2pSent += r.accepted;
++        if (r.rejected) p2pNote = 'relay: ' + r.accepted + ' ok / ' + r.rejected + ' rejected' + (r.reasons ? ' (' + Object.keys(r.reasons).join(', ') + ')' : '');
++        else if (p2pNote.indexOf('relay:') === 0) p2pNote = '';
++      } else if (r && r.error) p2pNote = 'relay: ' + r.error;
++    })
+-  el.textContent = `Open Feed on · ${p2pSent} ticks + ${p2pBarsSent} bars shared · ${p2pPeers} peer(s) · ${p2pIn} shared ticks received` + ...
++  el.textContent = `Open Feed on · ${p2pSent} ticks + ${p2pBarsSent} bars shared · ${p2pPeers} peer(s) · ${p2pIn} shared ticks received · ${nT} seen` + ...
+
+ // labels + placeholder
+-    <div class=set><span>Stop on loss (0 = n/a)</span>...
++    <div class=set><span>Stop on loss</span>...
+-<input data-k=p2pUrl type=text placeholder="http://localhost:3001" ...>
++<input data-k=p2pUrl type=text placeholder="https://openfeed.oxia.digital" ...>
+
+ // manifest
+-"version": "1.12.0",
+-"host_permissions": ["http://localhost/*", "http://127.0.0.1/*"],
++"version": "1.13.0",
++"host_permissions": ["http://localhost/*", "http://127.0.0.1/*", "https://openfeed.oxia.digital/*"],
+```
+New files: none.
+
+## [1.12.0] - 2026-12-05
+
+### Added
+- **Auto trade limits (shown when Auto trade is on).** Three new settings under Entry and gale: **Stop on loss** (`S.slLoss`), **Stop on profit** (`S.slProfit`) and **Max trades** (`S.maxTrade`); `0` disables each. Loss/profit are measured on the net P/L of the auto-trade session (entries resolved since Auto trade was switched on), and Max trades caps how many trades can be armed or queued at once even when the Market scan finds many high-score signals.
+- **Session P/L tracker.** `ATRUN = { base, baseN, stopped, why }` snapshots the resolved-journal net when Auto trade is enabled; `atNet()` returns the running session P/L and `atLimit()` latches a stop. The Auto-trade status line (`#abw`) now shows `· P/L <value>` and, once a target is hit, `Auto trade stopped: <reason> · P/L <value>`.
+
+### Changed
+- **Settings order** is now **Open Feed → Broker → Entry and gale → Advanced options → Panel → About**. The **Open Feed** card is now collapsible, matching **Advanced options** (`<div class=card><details id=ofeed><summary><b>Open Feed</b></summary>…`).
+- The stop fields are hidden unless Auto trade is on (`#atlim` toggled on the `ab` change and on build).
+- When a stop target is hit, queued-but-unarmed cycles are dropped and an armed entry is not placed; an already-placed order is allowed to resolve, but the cycle never doubles down into a gale.
+
+### Code changes
+```diff
+ // 1) state + session tracker
+-var S = { ..., ab: false, ac: false, xst: true, ... };
+-var AT = { ... }, ATQ = [], SCAN = { ... }, ...
++var S = { ..., ab: false, ac: false, slLoss: 0, slProfit: 0, maxTrade: 0, xst: true, ... };
++var AT = { ... }, ATQ = [], ATRUN = { base: 0, baseN: 0, stopped: false, why: '' }, SCAN = { ... }, ...
+
+ // 2) auto-trade helpers + guards
++function jrNet() { return S.jr.reduce((a, e) => a + (e.r && e.r !== '?' ? (e.pl || 0) : 0), 0); }
++function atNet() { return jrNet() - ATRUN.base; }
++function atSessionStart() { const R = S.jr.filter(e => e.r && e.r !== '?'); ATRUN.base = R.reduce((a, e) => a + (e.pl || 0), 0); ATRUN.baseN = R.length; ATRUN.stopped = false; ATRUN.why = ''; }
++function atLimit() {
++  if (!S.ab) return false;
++  const pl = atNet(), loss = +S.slLoss || 0, profit = +S.slProfit || 0;
++  if (loss > 0 && pl <= -loss) { ATRUN.stopped = true; ATRUN.why = 'loss limit ' + loss.toFixed(2) + ' hit'; }
++  else if (profit > 0 && pl >= profit) { ATRUN.stopped = true; ATRUN.why = 'profit target ' + profit.toFixed(2) + ' hit'; }
++  return ATRUN.stopped;
++}
+ function armTrade(a, d, tg, g = S.gale, stake = S.stake, mult = S.mult, sm = S.sg ? 1 : 0) {
+   if (!a || !d || S.tf !== 1) return;
++  if (ATRUN.stopped || atLimit()) return;
++  if ((+S.maxTrade || 0) > 0 && (AT.st ? 1 : 0) + ATQ.length >= +S.maxTrade) return;
+   if ((AT.st && AT.a === a && ...) || ATQ.some(...)) return;
+ ...
+     if (b.k < b.g) {
++      if (ATRUN.stopped) { if (primary) { cycleDone(); if (!AT.st) AT.msg = 'stopped: ' + ATRUN.why; } else b.done = true; return; }
+       const nextTs = b.tg + b.tf * 60000;
+
+ // 3) autoTrade enforces the stop before arming
+-  armPending(now);
+-  if (!AT.st && LV && LV.v && LV.v.d && !LV.mk && cur()) armTrade(cur(), LV.v.d, LV.tg);
++  if (atLimit()) {
++    ATQ = [];
++    if (AT.st === 'armed') cycleDone();
++  } else {
++    armPending(now);
++    if (!AT.st && LV && LV.v && LV.v.d && !LV.mk && cur()) armTrade(cur(), LV.v.d, LV.tg);
++  }
+
+ // 4) status line
+-    w.textContent = !S.ab ? '' : (AT.msg ? 'Auto trade: ' + AT.msg : (...));
++    w.textContent = ATRUN.stopped ? 'Auto trade stopped: ' + ATRUN.why + ' · P/L ' + sg(atNet())
++      : (AT.msg ? 'Auto trade: ' + AT.msg : (...)) + ' · P/L ' + sg(atNet());
+
+ // 5) settings markup: Open Feed first + collapsible, Entry and gale limits, Broker after Open Feed
+- <div class=card><h3>Entry and gale</h3> ... </div>
+- <div class=card><h3>Broker</h3> ... </div>
+- <div class=card><h3>Open Feed</h3> ... </div>
++ <div class=card><details id=ofeed><summary><b>Open Feed</b></summary> ... </details></div>
++ <div class=card><h3>Broker</h3> ... </div>
++ <div class=card><h3>Entry and gale</h3> ...
++   <div id=atlim hidden>
++    <div class=set><span>Stop on loss (0 = n/a)</span><input data-k=slLoss type=number step=0.01 min=0></div>
++    <div class=set><span>Stop on profit (0 = n/a)</span><input data-k=slProfit type=number step=0.01 min=0></div>
++    <div class=set><span>Max trades (0 = n/a)</span><input data-k=maxTrade type=number step=1 min=0></div>
++   </div>
++   <div id=abw class=m></div>
++ </div>
+
+ // 6) change handler: numeric keys, clamps, ab reset + atlim visibility
+-  const num = ['lead', 'gale', 'stake', 'mult', 'pay'];
++  const num = ['lead', 'gale', 'stake', 'mult', 'pay', 'slLoss', 'slProfit', 'maxTrade'];
+     S[k] = box ? el.checked : num.includes(k) ? +el.value : el.value;
++    if (k === 'maxTrade') S.maxTrade = Math.max(0, Math.floor(+S.maxTrade || 0));
++    if (k === 'slLoss' || k === 'slProfit') S[k] = Math.max(0, +S[k] || 0);
++    if (k === 'ab') { if (S.ab) atSessionStart(); else { ATQ = []; if (AT.st) cycleDone(); } const lim = $('#atlim'); if (lim) lim.hidden = !S.ab; draw(); }
+ ...
++  { const lim = $('#atlim'); if (lim) lim.hidden = !S.ab; }
+
+ // 7) reset the session window when the panel loads with Auto trade already on
+-load().then(() => { p2pEnsureId(); detectBrokerTz(); build(); ... });
++load().then(() => { p2pEnsureId(); detectBrokerTz(); if (S.ab) atSessionStart(); build(); ... });
+```
+
 ## [1.11.0] - 2026-12-04
 
 ### Added

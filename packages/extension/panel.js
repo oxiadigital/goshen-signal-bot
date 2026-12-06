@@ -1,13 +1,13 @@
 /* Goshen Signal Bot panel: tick -> candle builder, signal engine, gale plan, verified journal.
    It sends broker orders only when Auto trade is enabled by the user (Signal tab, Add signal, or Auto trade signal). */
-var S = { asset: 'auto', tf: 1, lead: 2, gale: 2, stake: 1, mult: 2.2, pay: 92, minq: 'medium', auto: true, skp: true, min: false, ab: false, ac: false, xst: true, x7: true, x20: false, sg: false, tz: 'auto', tab: 'sig', pos: null, shareP2p: false, p2pUrl: '', extId: '', jr: [] };
+var S = { asset: 'auto', tf: 1, lead: 1, gale: 0, stake: 1, mult: 2.2, pay: 92, minq: 'medium', auto: true, skp: false, min: false, ab: false, ac: false, slLoss: 0, slProfit: 0, maxTrade: 0, xst: true, x7: true, x20: false, sg: false, tz: 'auto', tab: 'sig', pos: null, shareP2p: false, p2pUrl: 'https://openfeed.oxia.digital', extId: '', jr: [] };
 var DB = {}, BARS = {}, AS = {}, CAT = {}, CATT = {}, off = 0, lastMax = 0, nT = 0, act = '', LV = null, lastB = -1, dirty = {}, sh = null, evs = new Set(), t0 = Date.now(), optKey = '', selLock = 0, sawChafor = false, swDone = false;
-var AT = { a: '', tf: 0, d: 0, k: 0, tg: 0, st: '', rf: 0, msg: '' }, ATQ = [], SCAN = { on: false, q: [], i: 0, res: {}, ign: new Set(), wait: 0, round: 0, busy: false, hit: false }, tab = 'sig', tfSynced = false, mktSel = '', mktT = 0, mktTimer = null, mktNote = '', mktB = -1, jrClearedAt = 0;
+var AT = { a: '', tf: 0, d: 0, k: 0, tg: 0, st: '', rf: 0, msg: '' }, ATQ = [], ATRUN = { base: 0, baseN: 0, stopped: false, why: '' }, SCAN = { on: false, q: [], i: 0, res: {}, ign: new Set(), wait: 0, round: 0, busy: false, hit: false }, tab = 'sig', tfSynced = false, mktSel = '', mktT = 0, mktTimer = null, mktNote = '', mktB = -1, jrClearedAt = 0;
 var tzOffMin = null, tzIana = '', lastTzCheck = 0, histReq = {};
 var DBV = {}, BV = {}, CC = {}, rescanT = 0, tzTries = 0;          // candle-cache versions, debounced rescan timer, timezone-probe counter
 /* ---- Open Feed (peer-assisted sharing) ---- */
 var P2POUT = [], p2pBusy = false, p2pOutAt = 0, p2pInAt = 0, p2pBarAt = 0, p2pBarIdx = 0, p2pPulling = false;
-var p2pSinceBy = {}, p2pIn = 0, p2pPeers = 0, p2pSent = 0, p2pBarsSent = 0, p2pNote = '', p2pCatAt = 0, p2pCatN = 0;
+var p2pSinceBy = {}, p2pIn = 0, p2pPeers = 0, p2pSent = 0, p2pBarsSent = 0, p2pNote = '', p2pCatAt = 0, p2pCatN = 0, p2pBarTickAt = 0;
 function rescanSoon(ms = 80) { if (rescanT) return; rescanT = setTimeout(() => { rescanT = 0; scan(); }, ms); }   // ONE rescan, however many ticks arrive
 const srv = () => Date.now() + off, cur = () => S.asset === 'auto' ? act : S.asset;
 const histOff = () => Math.max(9000, (+S.tf || 1) * 60 * 120);
@@ -100,7 +100,7 @@ const be = () => (10000 / (100 + S.pay)).toFixed(1), sg = x => (x >= 0 ? '+' : '
 const mmss = q => String(Math.floor(q / 60)).padStart(2, '0') + ':' + String(q % 60).padStart(2, '0');
 const $ = s => sh.querySelector(s);
 const save = () => { try { chrome.storage.local.set({ gsb: S }); } catch (e) { } };
-const load = () => new Promise(r => { try { chrome.storage.local.get('gsb', o => { Object.assign(S, (o && o.gsb) || {}); r(); }); } catch (e) { r(); } });
+const load = () => new Promise(r => { try { chrome.storage.local.get('gsb', o => { Object.assign(S, (o && o.gsb) || {}); if (!S.p2pMig) { if (!S.p2pUrl || S.p2pUrl === 'http://localhost:3001') S.p2pUrl = DEF_RELAY; S.p2pMig = true; } r(); }); } catch (e) { r(); } });
 const beep = () => { try { const a = new AudioContext(), o = a.createOscillator(); o.connect(a.destination); o.frequency.value = 880; o.start(); o.stop(a.currentTime + .15); } catch (e) { } };
 
 /* ---------- Open Feed: peer-assisted sharing (opt-in, off by default) ---------- */
@@ -114,7 +114,9 @@ function brokerId() {
     return h.replace(/^www\./, '') || 'unknown';
   } catch (e) { return 'unknown'; }
 }
-const p2pBase = () => ((S.p2pUrl || 'http://localhost:3001') + '').trim().replace(/\/+$/, '');
+const DEF_RELAY = 'https://openfeed.oxia.digital';
+const p2pNorm = u => { let s = (u == null ? '' : String(u)).trim().replace(/\/+$/, ''); if (!s) return DEF_RELAY; if (!/^https?:\/\//i.test(s)) s = 'https://' + s.replace(/^\/+/, ''); return s; };
+const p2pBase = () => p2pNorm(S.p2pUrl);
 function p2pFetchJson(url, opts) {                              // relay via the background worker so page CSP cannot block it
   return new Promise(resolve => {
     try {
@@ -140,7 +142,13 @@ function p2pFlushTicks() {                                      // push our own 
   const now = Date.now(); if (now - p2pOutAt < 1500) return; p2pOutAt = now;
   const batch = P2POUT.splice(0, 500); p2pBusy = true;
   p2pPost('/api/p2p/ticks', { broker: brokerId(), extId: S.extId, ticks: batch })
-    .then(r => { if (r && typeof r.accepted === 'number') p2pSent += r.accepted; else if (r && r.error) p2pNote = 'relay: ' + r.error; })
+    .then(r => {
+      if (r && typeof r.accepted === 'number') {
+        p2pSent += r.accepted;
+        if (r.rejected) p2pNote = 'relay: ' + r.accepted + ' ok / ' + r.rejected + ' rejected' + (r.reasons ? ' (' + Object.keys(r.reasons).join(', ') + ')' : '');
+        else if (p2pNote.indexOf('relay:') === 0) p2pNote = '';
+      } else if (r && r.error) p2pNote = 'relay: ' + r.error;
+    })
     .then(() => { p2pBusy = false; p2pDraw(); }, () => { p2pBusy = false; });
 }
 function p2pShareBars() {                                       // share OHLC history (the market-scan data) in rotating windows
@@ -159,6 +167,17 @@ function p2pShareBars() {                                       // share OHLC hi
   p2pBarIdx = (p2pBarIdx + symbolsPer) % Math.max(1, codes.length);
   if (bars.length) p2pPost('/api/p2p/bars', { broker: brokerId(), extId: S.extId, bars })
     .then(r => { if (r && typeof r.accepted === 'number') p2pBarsSent += r.accepted; });
+}
+function p2pShareBarTick() {                                    // fallback: when the broker stops streaming live ticks, share the latest bar close so peers keep a fresh price
+  if (!S.shareP2p || !S.extId) return;
+  const a = cur(); if (!a) return;
+  const now = srv(); if (now - p2pBarTickAt < 3000) return; p2pBarTickAt = now;
+  if (now - (AS[a] || 0) < 4000) return;                        // live ticks already arriving
+  const B = BARS[a]; if (!B || !B.m.size) return;
+  const ks = [...B.m.keys()].sort((x, y) => x - y), sec = ks[ks.length - 1], nowS = Math.floor(now / 1000);
+  if (!sec || nowS - sec > 180) return;                         // ignore stale history (market closed)
+  const b = B.m.get(sec); if (!b || !(b[3] > 0)) return;
+  if (P2POUT.length < 500) P2POUT.push({ symbol: a, ts: nowS, price: b[3] });
 }
 function p2pShareCatalog() {                                    // share the broker asset list (names + payouts) so clients can build the pair picker
   if (!S.shareP2p || !S.extId) return;
@@ -188,9 +207,9 @@ function p2pPull() {                                            // receive peer 
 function p2pDraw() {
   const el = sh && sh.querySelector('#p2pw'); if (!el) return;
   if (!S.shareP2p) { el.textContent = 'Open Feed off: nothing leaves this device.'; return; }
-  el.textContent = `Open Feed on · ${p2pSent} ticks + ${p2pBarsSent} bars shared · ${p2pPeers} peer(s) · ${p2pIn} shared ticks received` + (p2pNote ? ' · ' + p2pNote : '');
+  el.textContent = `Open Feed on · ${p2pSent} ticks + ${p2pBarsSent} bars shared · ${p2pPeers} peer(s) · ${p2pIn} shared ticks received · ${nT} seen` + (p2pNote ? ' · ' + p2pNote : '');
 }
-function p2pTick() { if (!S.shareP2p) return; p2pFlushTicks(); p2pShareBars(); p2pShareCatalog(); p2pPull(); }
+function p2pTick() { if (!S.shareP2p) return; p2pFlushTicks(); p2pShareBars(); p2pShareBarTick(); p2pShareCatalog(); p2pPull(); }
 
 /* ---------- broker data in ---------- */
 function tick(a, ts, p, src) {
@@ -213,7 +232,7 @@ function tick(a, ts, p, src) {
 function walk(j, d = 0) {
   if (d > 4 || j == null) return;
   if (Array.isArray(j)) {
-    if (j.length === 3 && typeof j[0] === 'string' && typeof j[1] === 'number' && typeof j[2] === 'number') return tick(j[0], j[1], j[2]);
+    if (j.length === 3 && typeof j[0] === 'string' && isFinite(+j[1]) && isFinite(+j[2])) return tick(j[0], +j[1], +j[2]);
     if (j.length === 1 && Array.isArray(j[0]) && j[0].length === 2 && typeof j[0][0] === 'string' && typeof j[0][1] === 'number') { act = j[0][0]; sawChafor = true; return; }   // chafor: broker's chart asset
     j.forEach(x => walk(x, d + 1));
   } else if (typeof j === 'object') {
@@ -221,7 +240,7 @@ function walk(j, d = 0) {
       if (j[k] != null && applyTzHint(parseTzVal(j[k]), false)) { updateTzOpt(); draw(); }
     }
     if (typeof j.asset === 'string' && Array.isArray(j.history)) {
-      j.history.forEach(h => Array.isArray(h) && typeof h[0] === 'number' && typeof h[1] === 'number' && tick(j.asset, h[0], h[1]));
+      j.history.forEach(h => Array.isArray(h) && isFinite(+h[0]) && isFinite(+h[1]) && tick(j.asset, +h[0], +h[1]));
       if (!act || j.asset === S.asset) act = j.asset;            // history for the chart asset (or the pair you switched to)
     }
     if (typeof j.asset === 'string' && Array.isArray(j.data) && j.data[0] && typeof j.data[0].close === 'number') {
@@ -234,6 +253,22 @@ function walk(j, d = 0) {
       if (B.m.size > 20000) { const ks = [...B.m.keys()].sort((x, y) => x - y); ks.slice(0, ks.length - 20000).forEach(k => B.m.delete(k)); }
       if (!act || a === S.asset) act = a;
       if (a === cur() && (!LV || LV.wait !== undefined)) rescanSoon();
+    }
+    if (typeof j.asset === 'string' && Array.isArray(j.data) && j.data[0] && typeof j.data[0].close !== 'number' && Array.isArray(j.data[0]) && isFinite(+j.data[0][0]) && isFinite(+j.data[0][1])) {
+      j.data.forEach(h => Array.isArray(h) && isFinite(+h[0]) && isFinite(+h[1]) && tick(j.asset, +h[0], +h[1]));   // asset + data: [[ts, price], ...]
+    }
+    if (typeof j.asset === 'string') {
+      for (const k of ['ticks', 'stream', 'quotes', 'prices', 'values']) {
+        if (Array.isArray(j[k])) j[k].forEach(h => Array.isArray(h) && isFinite(+h[0]) && isFinite(+h[1]) && tick(j.asset, +h[0], +h[1]));
+      }
+      if (isFinite(+j.time) && isFinite(+j.price)) tick(j.asset, +j.time, +j.price);   // asset + time + price
+    }
+    if (typeof j.active === 'string' && isFinite(+j.time) && isFinite(+j.price)) tick(j.active, +j.time, +j.price);
+    if (typeof j.asset !== 'string') {
+      for (const k of Object.keys(j)) {
+        const v = j[k];
+        if (k.length <= 20 && Array.isArray(v) && v.length && Array.isArray(v[0]) && v[0].length === 2 && isFinite(+v[0][0]) && isFinite(+v[0][1])) v.forEach(h => Array.isArray(h) && h.length === 2 && isFinite(+h[0]) && isFinite(+h[1]) && tick(k, +h[0], +h[1]));
+      }
     }
     Object.values(j).forEach(x => walk(x, d + 1));
   }
@@ -616,7 +651,12 @@ function ui() {
   autoTrade();
   const w = $('#abw');
   if (w) {
-    w.textContent = !S.ab ? '' : (AT.msg ? 'Auto trade: ' + AT.msg : (accDemo() ? 'Auto trade armed (demo account).' : 'Auto trade armed — LIVE account, real money!'));
+    if (!S.ab) w.textContent = '';
+    else {
+      const pl = sg(atNet());
+      w.textContent = ATRUN.stopped ? 'Auto trade stopped: ' + ATRUN.why + ' · P/L ' + pl
+        : (AT.msg ? 'Auto trade: ' + AT.msg : (accDemo() ? 'Auto trade armed (demo account).' : 'Auto trade armed — LIVE account, real money!')) + ' · P/L ' + pl;
+    }
     w.className = !accDemo() ? 'dn' : 'm';
   }
 }
@@ -685,9 +725,25 @@ function accDemo() { try { const t = (document.querySelector('.right-block__item
 function placeOrder(asset, dir, amount) {
   try { window.postMessage({ gsbCmd: 'order', code: asset, amount: +amount.toFixed(2), action: dir > 0 ? 'call' : 'put', isDemo: accDemo(), id: Date.now() % 100000000 }, '*'); } catch (e) { }
 }
+function jrNet() { return S.jr.reduce((a, e) => a + (e.r && e.r !== '?' ? (e.pl || 0) : 0), 0); }
+function atNet() { return jrNet() - ATRUN.base; }                          // auto-trade session P/L since it was switched on
+function atSessionStart() {
+  const R = S.jr.filter(e => e.r && e.r !== '?');
+  ATRUN.base = R.reduce((a, e) => a + (e.pl || 0), 0);
+  ATRUN.baseN = R.length; ATRUN.stopped = false; ATRUN.why = '';
+}
+function atLimit() {                                                       // true once a stop-on-loss/profit target is reached
+  if (!S.ab) return false;
+  const pl = atNet(), loss = +S.slLoss || 0, profit = +S.slProfit || 0;
+  if (loss > 0 && pl <= -loss) { ATRUN.stopped = true; ATRUN.why = 'loss limit ' + loss.toFixed(2) + ' hit'; }
+  else if (profit > 0 && pl >= profit) { ATRUN.stopped = true; ATRUN.why = 'profit target ' + profit.toFixed(2) + ' hit'; }
+  return ATRUN.stopped;
+}
 function cycleDone() { AT = ATQ.length ? ATQ.shift() : { a: '', tf: 0, d: 0, k: 0, tg: 0, st: '', rf: 0, msg: '' }; }
 function armTrade(a, d, tg, g = S.gale, stake = S.stake, mult = S.mult, sm = S.sg ? 1 : 0) {
   if (!a || !d || S.tf !== 1) return;
+  if (ATRUN.stopped || atLimit()) return;                                  // a stop target is in force: never arm a new trade
+  if ((+S.maxTrade || 0) > 0 && (AT.st ? 1 : 0) + ATQ.length >= +S.maxTrade) return;   // cap on trades armed/queued at once
   if ((AT.st && AT.a === a && AT.tf === 1 && AT.tg === tg) || ATQ.some(b => b.a === a && b.tf === 1 && b.tg === tg)) return;
   const b = { a, tf: 1, d, k: 0, g: Math.max(0, Number(g) || 0), stake: Number(stake) || S.stake, mult: Number(mult) || S.mult, sm: sm ? 1 : 0, tg0: tg, tg, st: 'armed', rf: 0, msg: `Armed ${d > 0 ? 'CALL' : 'PUT'} ${a} @ ${fm(tg)}` };
   if (!AT.st) AT = b; else ATQ.push(b);
@@ -714,17 +770,28 @@ function stepTrade(b, now, primary) {
       b.st = 'placed'; b.msg = `${b.d > 0 ? 'CALL' : 'PUT'} ${amount.toFixed(2)} @ ${fm(b.tg)}${b.k ? ' · gale ' + b.k : ''}`;
     } else if (now > b.tg + win + 5000) {
       const je = S.jr.find(x => x.a === b.a && x.tf === b.tf && x.tg === b.tg0 && !x.r);
-      if (je && b.k > 0) { je.miss = b.k; save(); }                 // a gale that was never placed: record why the journal has no order for it
+      if (je) {
+        if (b.k > 0) { je.miss = b.k; save(); resolveAll(); }       // a gale that was never placed: close it now so it stops blocking the pair
+        else { je.sent = true; je.r = '?'; je.pl = 0; save(); }     // the entry itself was never placed: nothing was traded
+      }
       if (primary) { cycleDone(); AT.msg = 'missed the entry/gale window'; } else b.done = true;
     }
     return;
   }
   if (b.st === 'placed') {
     const cs = closed(b.a, b.tf), c = cs.find(x => x.t === b.tg);
-    if (!c) return;
+    if (!c) {
+      if (now > b.tg + b.tf * 60000 + 20000) {                      // the candle never showed up: stop waiting so the queue can advance
+        const je = S.jr.find(x => x.a === b.a && x.tf === b.tf && x.tg === b.tg0 && !x.r);
+        if (je) { je.r = '?'; je.pl = 0; save(); }
+        if (primary) { cycleDone(); AT.msg = 'no candle for the placed trade · continuing'; } else b.done = true;
+      }
+      return;
+    }
     if (c.c === c.o) { if (++b.rf > 3) { if (primary) cycleDone(); else b.done = true; return; } b.tg += b.tf * 60000; b.st = 'armed'; return; }
     if (b.d * (c.c - c.o) > 0) { if (primary) { cycleDone(); if (!AT.st) AT.msg = 'won'; } else b.done = true; return; }
     if (b.k < b.g) {                                               // lost: gale k+1, never more than the cap saved with the signal
+      if (ATRUN.stopped) { if (primary) { cycleDone(); if (!AT.st) AT.msg = 'stopped: ' + ATRUN.why; } else b.done = true; return; }   // stop target hit: never double down
       const nextTs = b.tg + b.tf * 60000;
       const je = S.jr.find(x => x.a === b.a && x.tf === b.tf && x.tg === b.tg0);
       if (je && (je.r === '?' || je.sk || (je.ev || []).some(x => x.k === b.k + 1))) { if (primary) cycleDone(); else b.done = true; return; }   // never place a gale the journal already recorded (unresolved, skipped, or its candle already judged)
@@ -742,12 +809,17 @@ function stepTrade(b, now, primary) {
   }
 }
 function autoTrade() {                                           // place the entry at the scheduled candle, then gale on losses
-  if (!S.ab) { ATQ = []; if (AT.st) cycleDone(); return; }
+  if (!S.ab) { ATQ = []; if (AT.st) cycleDone(); ATRUN.stopped = false; ATRUN.why = ''; return; }
   if (S.tf !== 1) { ATQ = []; if (AT.st) cycleDone(); AT.msg = '1-min only on this page'; return; }
   const now = srv();
   if (AT.st || ATQ.length) resolveAll();                         // resolve closed candles first so stepTrade reads the journal's gale decision
-  armPending(now);
-  if (!AT.st && LV && LV.v && LV.v.d && !LV.mk && cur()) armTrade(cur(), LV.v.d, LV.tg);
+  if (atLimit()) {                                               // stop-on-loss / stop-on-profit reached
+    ATQ = [];                                                    // drop trades that were armed but not placed yet
+    if (AT.st === 'armed') cycleDone();                          // do not place an entry after the stop line is hit
+  } else {
+    armPending(now);
+    if (!AT.st && LV && LV.v && LV.v.d && !LV.mk && cur()) armTrade(cur(), LV.v.d, LV.tg);
+  }
   if (AT.st) stepTrade(AT, now, true);
   if (ATQ.length) { ATQ.forEach(b => stepTrade(b, now, false)); ATQ = ATQ.filter(b => !b.done); if (!AT.st && ATQ.length) AT = ATQ.shift(); }
 }
@@ -1038,6 +1110,17 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
   <div class=card><h3>Records</h3><div class=set><span>Filter by date</span><input type=date id=jbd></div><div id=jbl></div></div>
 </section>
 <section class="v" id=v-set hidden>
+ <div class=card><details id=ofeed><summary><b>Open Feed</b></summary>
+  <label class="set"><span>Share broker data with other Goshen users</span><input type=checkbox data-k=shareP2p></label>
+   <div class=set><span>Relay URL</span><input data-k=p2pUrl type=text placeholder="https://openfeed.oxia.digital" style="max-width:62%"></div>
+  <div class=m id=p2pw>Open Feed off: nothing leaves this device.</div>
+  <div class=m>Opt-in, off by default. When on, the extension shares the broker ticks and candle history it already receives with the Goshen relay so other extensions and the mobile app can read the same broker's feed. Data is keyed per broker, checks for price conflicts and expires automatically. Turn it off to stop sharing immediately.</div>
+ </details></div>
+ <div class=card><h3>Broker</h3>
+  <div class=set><span>Payout %</span><input data-k=pay type=number min=50 max=99></div>
+  <div class=set><span>Min quality</span><select data-k=minq><option value=low>Low</option><option value=medium>Medium</option><option value=high>High</option></select></div>
+  <div class=set><span>Timezone</span><select data-k=tz><option value=auto>Auto</option>${[-720, -660, -600, -540, -480, -420, -360, -300, -240, -210, -180, -120, -60, 0, 60, 120, 180, 210, 240, 270, 300, 330, 345, 360, 390, 420, 480, 540, 570, 600, 660, 720, 780, 840].map(m => `<option value="${m}">${fmtOff(m)}</option>`).join('')}</select></div>
+ </div>
  <div class=card><h3>Entry and gale</h3>
   <div class=set><span>Entry candle</span><select data-k=lead><option value=1>Next</option><option value=2>2nd next</option><option value=3>3rd next</option></select></div>
   <div class=set><span>Gale</span><select data-k=gale><option value=0>Off</option><option value=1>1st gale</option><option value=2>2nd gale</option></select></div>
@@ -1045,19 +1128,14 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
   <div class=set><span>Multiplier</span><input data-k=mult type=number step=0.1 min=1 max=5></div>
   <label class="set"><span>Skip signals during a gale cycle</span><input type=checkbox data-k=skp></label>
   <label class="set"><span>Auto trade on signal (real orders)</span><input type=checkbox data-k=ab></label>
+  <div id=atlim hidden>
+   <div class="m" style="margin:6px 0 2px">Auto trade limits (0 = off). Stop on loss and stop on profit measure the net result since Auto trade was switched on; Max trades caps how many trades are armed or queued at once.</div>
+    <div class=set><span>Stop on loss</span><input data-k=slLoss type=number step=0.01 min=0></div>
+    <div class=set><span>Stop on profit</span><input data-k=slProfit type=number step=0.01 min=0></div>
+    <div class=set><span>Max trades</span><input data-k=maxTrade type=number step=1 min=0></div>
+  </div>
   <div id=abw class=m></div>
  </div>
- <div class=card><h3>Broker</h3>
-  <div class=set><span>Payout %</span><input data-k=pay type=number min=50 max=99></div>
-  <div class=set><span>Min quality</span><select data-k=minq><option value=low>Low</option><option value=medium>Medium</option><option value=high>High</option></select></div>
-  <div class=set><span>Timezone</span><select data-k=tz><option value=auto>Auto</option>${[-720, -660, -600, -540, -480, -420, -360, -300, -240, -210, -180, -120, -60, 0, 60, 120, 180, 210, 240, 270, 300, 330, 345, 360, 390, 420, 480, 540, 570, 600, 660, 720, 780, 840].map(m => `<option value="${m}">${fmtOff(m)}</option>`).join('')}</select></div>
-  </div>
-   <div class=card><h3>Open Feed</h3>
-    <label class="set"><span>Share broker data with other Goshen users</span><input type=checkbox data-k=shareP2p></label>
-    <div class=set><span>Relay URL</span><input data-k=p2pUrl type=text placeholder="http://localhost:3001" style="max-width:62%"></div>
-    <div class=m id=p2pw>Open Feed off: nothing leaves this device.</div>
-    <div class=m>Opt-in, off by default. When on, the extension shares the broker ticks and candle history it already receives with the Goshen relay so other extensions and the mobile app can read the same broker's feed. Data is keyed per broker, checks for price conflicts and expires automatically. Turn it off to stop sharing immediately.</div>
-   </div>
    <div class=card><details id=adv><summary><b>Advanced options</b></summary>
    <div class=m style="margin:8px 0">Optional score indicators and gale behaviour. They apply to the next scan, to Market scan and to the Backtest.</div>
    <label class="set"><span>Stochastic (14,3) in the score</span><input type=checkbox data-k=xst></label>
@@ -1084,15 +1162,22 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
 </nav></div></div>`;
   $('#p').classList.toggle('min', !!S.min);
   $('#mn').onclick = () => { S.min = !S.min; $('#p').classList.toggle('min', S.min); save(); };
-  const num = ['lead', 'gale', 'stake', 'mult', 'pay'];
+  const num = ['lead', 'gale', 'stake', 'mult', 'pay', 'slLoss', 'slProfit', 'maxTrade'];
   sh.querySelectorAll('[data-k]').forEach(el => {
     const k = el.dataset.k, box = el.type === 'checkbox';
     el[box ? 'checked' : 'value'] = S[k];
     el.onchange = () => {
       S[k] = box ? el.checked : num.includes(k) ? +el.value : el.value;
+      if (k === 'maxTrade') S.maxTrade = Math.max(0, Math.floor(+S.maxTrade || 0));
+      if (k === 'slLoss' || k === 'slProfit') S[k] = Math.max(0, +S[k] || 0);
       save(); lastB = -1; draw();
       if (k === 'xst' || k === 'x7' || k === 'x20' || k === 'sg') { SCAN.res = {}; drawMkt(); rescanSoon(30); }   // the score rules changed: rescore
       if (k === 'tz') { updateTzOpt(); drawMkt(); }
+      if (k === 'ab') {
+        if (S.ab) atSessionStart(); else { ATQ = []; if (AT.st) cycleDone(); }
+        const lim = $('#atlim'); if (lim) lim.hidden = !S.ab;
+        draw();
+      }
       if (k === 'shareP2p') { P2POUT = []; p2pBarIdx = 0; p2pNote = ''; if (S.shareP2p) p2pEnsureId(); p2pDraw(); }
       if (k === 'p2pUrl') { p2pNote = ''; p2pDraw(); }
       if (k === 'pay') {
@@ -1103,6 +1188,7 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
       }
     };
   });
+  { const lim = $('#atlim'); if (lim) lim.hidden = !S.ab; }
   $('#tfs').querySelectorAll('button').forEach(b => b.onclick = () => {
     S.tf = +b.dataset.tf; save(); lastB = -1; draw();
     chartTf(S.tf);
@@ -1168,4 +1254,4 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
   if (S.pos) place(S.pos.x, S.pos.y); else placeDefault();
   setTab(S.tab || 'sig');
 }
-load().then(() => { p2pEnsureId(); detectBrokerTz(); build(); updateTzOpt(); draw(); chart(cur() ? closed(cur(), S.tf) : []); p2pDraw(); ui(); setInterval(ui, 500); });
+load().then(() => { p2pEnsureId(); detectBrokerTz(); if (S.ab) atSessionStart(); build(); updateTzOpt(); draw(); chart(cur() ? closed(cur(), S.tf) : []); p2pDraw(); ui(); setInterval(ui, 500); });

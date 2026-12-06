@@ -1,4 +1,4 @@
-GOSHEN SIGNAL BOT - Chrome extension (v1.11.0)
+GOSHEN SIGNAL BOT - Chrome extension (v1.13.1)
 
 INSTALL
 1. Unzip this folder.
@@ -57,8 +57,9 @@ OPEN FEED (optional, off by default)
 - Settings > Open Feed lets you share the broker ticks and candle history this extension already receives with the Goshen
   relay, so other Goshen extensions and the mobile app can read the same broker's feed. The primary goal is to give the
   phone app real market data even though it cannot run a browser extension.
-- Turn on "Share broker data with other Goshen users" and set the Relay URL (default http://localhost:3001). Off by
-  default: nothing leaves your device until you turn it on. Turn it off to stop sharing immediately.
+- Turn on "Share broker data with other Goshen users". The Relay URL defaults to https://openfeed.oxia.digital (set a
+  different one only if you run your own relay). Off by default: nothing leaves your device until you turn it on. Turn it
+  off to stop sharing immediately.
 - Only market data is shared (broker, pair, timestamps, prices, OHLC) plus a random extension id. No personal data, no
   account or order information. Data is kept per broker, checked for price conflicts against other peers, and expires
   automatically. The panel line under the switch shows sent ticks/bars, peers seen and shared ticks received.
