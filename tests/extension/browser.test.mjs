@@ -322,6 +322,110 @@ try {
   chk('F3 gale is placed on the market pair with the snapshotted multiplier', F.galeOrders.length === 1 && F.galeOrders[0].amt === 2.2 && F.galePk === 1, { galeOrders: F.galeOrders, galePk: F.galePk });
   chk('F4 gale card shows the market pair and its gale', /USD\/JPY OTC/.test(F.card) && /G1/.test(F.card), F.card);
 
+  /* G: the skip rule must release a pair once a trade is over, instead of holding it for a
+     fixed (gale+3) tail. A placed entry whose candle never forms (unstreamed market pair)
+     must not keep the pair skipped past its own candle. */
+  const G = await run(`(() => {
+    off = 0; S.ab = true; S.skp = true; S.tf = 1; S.gale = 1;
+    const a = 'USDCAD_otc';
+    const tg = Math.floor(Date.now() / 60000) * 60000 - 60000;   // entry candle, already closed by the next signal
+    BARS[a] = { p: 60, m: new Map() }; BV[a] = (BV[a] || 0) + 1; CC = {};   // no candle ever forms for this pair
+    S.jr = [{ a: a, tf: 1, tg: tg, g: 1, st: 1, mu: 2.2, py: 92, d: 1, sm: 0, lg: tg, pk: 0, sent: true, r: '', ev: [] }];
+    AT = { a: a, tf: 1, d: 1, k: 0, tg: tg, tg0: tg, g: 1, stake: 1, mult: 2.2, sm: 0, st: 'placed', rf: 0, msg: '' };
+    ATQ = [];
+    return {
+      during: signalBlocked(a, 1, tg + 60000, tg + 30000),      // inside the entry candle: still blocked
+      after: signalBlocked(a, 1, tg + 60000, tg + 61000),       // entry closed, no candle: must release
+    };
+  })()`);
+  chk('G1 a missing-candle entry releases the pair after its candle closes', G.during === true && G.after === false, G);
+
+  const G2 = await run(`(() => {
+    off = 0; S.ab = true; S.skp = true; S.tf = 1; S.gale = 1;
+    const a = 'USDCAD_otc';
+    const tg = Math.floor(Date.now() / 60000) * 60000 - 60000;
+    S.jr = [{ a: a, tf: 1, tg: tg, g: 1, st: 1, mu: 2.2, py: 92, d: 1, sm: 0, lg: tg, pk: 0, sent: true, r: '', ev: [],
+      nx: { k: 1, ts: tg + 60000, act: 'same', d: 1, s: 2.2, conf: 0 } }];
+    AT = { a: a, tf: 1, d: 1, k: 1, tg: tg + 60000, tg0: tg, g: 1, stake: 1, mult: 2.2, sm: 0, st: 'armed', rf: 0, msg: '' };
+    ATQ = [];
+    return { blocked: signalBlocked(a, 1, tg + 60000, tg + 61000) };   // next signal at the pending gale candle
+  })()`);
+  chk('G2 a confirmed loss still holds the pair through the pending gale candle', G2.blocked === true, G2);
+
+  const G3 = await run(`(() => {
+    off = 0; S.ab = true; S.skp = true; S.tf = 1; S.gale = 1;
+    const a = 'EURUSD_otc';
+    const tg = Math.floor(Date.now() / 60000) * 60000 - 60000;
+    BARS[a] = { p: 60, m: new Map([[tg / 1000, [1.0, 1.2, 0.9, 1.1]]]) }; BV[a] = (BV[a] || 0) + 1; CC = {};   // +1 BUY wins
+    S.jr = [{ a: a, tf: 1, tg: tg, g: 1, st: 1, mu: 2.2, py: 92, d: 1, sm: 0, lg: tg, pk: 0, sent: true, r: '', ev: [] }];
+    off = (tg + 61000) - Date.now();
+    resolveAll();
+    AT = { a: a, tf: 1, d: 1, k: 0, tg: tg, tg0: tg, g: 1, stake: 1, mult: 2.2, sm: 0, st: 'placed', rf: 0, msg: '' };
+    ATQ = [];
+    return { r: S.jr[0].r, blocked: signalBlocked(a, 1, tg + 60000, srv()) };
+  })()`);
+  chk('G3 a winning entry releases the pair for the next signal', G3.r === 'W' && G3.blocked === false, G3);
+
+  /* H: a market-scanned pair that is not the chart asset must be subscribed (subfor + history)
+     while its cycle is live, then released afterwards, so its entry/gale candles actually form. */
+  const H = await run(`(() => {
+    off = 0; S.ab = true; S.tf = 1; S.ac = true; S.maxTrade = 0; ATRUN.stopped = false; S.jr = [];
+    const a = 'AUDUSD_otc';
+    act = 'EURUSD_otc'; S.asset = 'EURUSD_otc'; lastMax = Date.now();
+    AT = { a: '', tf: 1, d: 0, k: 0, tg: 0, st: '', rf: 0, msg: '' }; ATQ = []; SUBS.clear();
+    const cmds = [], orig = window.postMessage;
+    window.postMessage = function (m, t) { if (m && m.gsbCmd) cmds.push(m); return orig.call(window, m, t); };
+    armTrade(a, 1, Math.floor(Date.now() / 60000) * 60000 + 60000, 1);
+    const scanned = cmds.filter(m => m.gsbCmd === 'scan' && m.code === a).length, subsHas = SUBS.has(a);
+    AT = { a: a, tf: 1, d: 1, k: 0, tg: 0, st: 'placed', rf: 0, msg: '' };
+    cycleDone();
+    const unscanned = cmds.filter(m => m.gsbCmd === 'unscan' && m.code === a).length;
+    window.postMessage = orig;
+    return { scanned, subsHas, unscanned, after: SUBS.has(a) };
+  })()`);
+  chk('H1 a traded market pair is subscribed so its candles form off-chart', H.scanned === 1 && H.subsHas === true, H);
+  chk('H2 a finished cycle unsubscribes the pair, leaving the chart asset alone', H.unscanned === 1 && H.after === false, H);
+
+  /* I: broker deal frames are authoritative. A closed deal is matched to the live cycle by
+     requestId and judges it even when no candle ever forms for the pair. */
+  const I1 = await run(`(() => {
+    off = 0; S.tf = 1; S.ab = false;
+    const a = 'NZDUSD_otc', tg = Math.floor(Date.now() / 60000) * 60000 - 60000;
+    S.jr = [{ a: a, tf: 1, tg: tg, g: 1, st: 1, mu: 2.2, py: 92, d: 1, sm: 0, lg: tg, pk: 0, sent: true, r: '', ev: [] }];
+    AT = { a: a, tf: 1, d: 1, k: 0, tg: tg, tg0: tg, g: 1, stake: 1, mult: 2.2, sm: 0, st: 'placed', rf: 0, rid: 5550001, msg: '' };
+    ATQ = []; BARS[a] = { p: 60, m: new Map() }; BV[a] = (BV[a] || 0) + 1; CC = {};
+    const hit = parseDeals([{ asset: a, requestId: 5550001, profit: -1, closePrice: 1.23, id: 9001, command: 0, openTimestamp: Math.floor(tg / 1000) }]);
+    const deal = { win: AT.res && AT.res.win, pl: S.jr[0].pl, broker: S.jr[0].broker, rid: S.jr[0].rid };
+    stepTrade(AT, srv(), true);
+    return { hit, deal, k: AT.k, st: AT.st, nx: S.jr[0].nx && S.jr[0].nx.k };
+  })()`);
+  chk('I1 a closed broker deal is matched to the live cycle by requestId', I1.hit === true && I1.deal.win === false && I1.deal.pl === -1 && I1.deal.broker === 1 && I1.deal.rid === 5550001, I1);
+  chk('I2 the broker loss arms the next gale with no candle on the pair', I1.k === 1 && I1.st === 'armed' && I1.nx === 1, I1);
+
+  const I3 = await run(`(() => {
+    off = 0; S.tf = 1; S.ab = false;
+    const a = 'GBPUSD_otc', tg = Math.floor(Date.now() / 60000) * 60000 - 60000;
+    S.jr = [{ a: a, tf: 1, tg: tg, g: 1, st: 1, mu: 2.2, py: 92, d: 1, sm: 0, lg: tg, pk: 1, sent: true, r: '', ev: [] }];
+    AT = { a: a, tf: 1, d: 1, k: 1, tg: tg, tg0: tg, g: 1, stake: 1, mult: 2.2, sm: 0, st: 'placed', rf: 0, rid: 5550002, msg: '' };
+    ATQ = []; BARS[a] = { p: 60, m: new Map() };
+    parseDeals([{ asset: a, requestId: 5550002, profit: 0.92, closePrice: 1.31, id: 9002, command: 1, openTimestamp: Math.floor(tg / 1000) }]);
+    stepTrade(AT, srv(), true);
+    return { r: S.jr[0].r, pl: S.jr[0].pl, st: AT.st };
+  })()`);
+  chk('I3 a broker win closes the cycle and records the net P/L', I3.r === 'G1' && I3.pl === 0.92 && I3.st === '', I3);
+
+  const I4 = await run(`(() => {
+    off = 0; S.tf = 1; S.ab = false;
+    const a = 'EURGBP_otc', tg = Math.floor(Date.now() / 60000) * 60000 - 60000;
+    BARS[a] = { p: 60, m: new Map([[tg / 1000, [1.0, 1.2, 0.9, 1.1]]]) }; BV[a] = (BV[a] || 0) + 1; CC = {};
+    S.jr = [{ a: a, tf: 1, tg: tg, g: 1, st: 1, mu: 2.2, py: 92, d: 1, sm: 0, lg: tg, pk: 1, sent: true, r: '', broker: 1, ev: [] }];
+    AT = { a: '', tf: 1, d: 0, k: 0, tg: 0, st: '', rf: 0, msg: '' }; ATQ = [];
+    off = (tg + 61000) - Date.now();
+    resolveAll();
+    return { r: S.jr[0].r };
+  })()`);
+  chk('I4 resolveAll never overrides a broker-owned result with candles', I4.r === '', I4);
+
   if (pageErrors.length) console.log('page console errors:', pageErrors.slice(0, 8));
 } catch (e) {
   fail++;

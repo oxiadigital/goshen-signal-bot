@@ -1,3 +1,86 @@
+## [1.13.7] - 2026-12-07
+
+### Added
+- **Broker deal results now judge auto-trade cycles.** Auto trade used to rely solely on candles to decide "won/lost" and arm the next gale. A market-scanned pair that was not the chart asset could be traded while it had no live stream, so its entry candle never formed and the cycle was abandoned ("no candle") instead of gale-ing. Closed deal frames are now parsed (`parseDeals`) and matched to the live cycle by the `requestId` echoed back from `openOrder` (fallback: asset + `openTimestamp`), then `stepTrade()` trusts that outcome: loss → next gale (capped by the signal), win → cycle done. Candle judging remains the fallback when no broker result arrives. Broker-owned journal entries are marked `broker:1` and `resolveAll()` never overrides them. Closed deals are de-duplicated by deal id (`DEALIDS`) so a repeated frame cannot double-count the net P/L.
+- **Traded market pairs are subscribed off-chart.** `ensureSub()` posts `{gsbCmd:'scan'}` (subfor + history) for a pair that is not the chart asset whenever it is armed/placed, and `dropSub()` posts `{gsbCmd:'unscan'}` in `cycleDone()` once no cycle or unresolved journal entry needs it. `subsCleanup()` (run from `ui()`) releases leftovers. The chart asset is never unsubscribed. Restored cycles re-subscribe on the next `autoTrade()` tick.
+- **Bar-first candle judging.** `judgeCandle()` prefers the broker's OHLC bar (`BARS[a].m`) over the tick-merged candle, so the outcome is judged from authoritative data when ticks are sparse; a missing candle re-requests history and is abandoned after close + 45 s (was +20 s).
+
+### Code changes
+```diff
+  var DB = {}, BARS = {}, ..., sawChafor = false, swDone = false, SUBS = new Set();
++ function ensureSub(code) {
++   if (!code || code === act || code === S.asset || SUBS.has(code)) return;
++   if (!lastMax) return;
++   subMsg(code); SUBS.add(code);
++ }
++ function dropSub(code) {
++   if (!code || !SUBS.has(code)) return;
++   if (code === act || code === S.asset) return;
++   if (AT.a === code || ATQ.some(b => b.a === code)) return;
++   if (S.jr.some(e => !e.r && e.a === code)) return;
++   SUBS.delete(code);
++   try { window.postMessage({ gsbCmd: 'unscan', code }, '*'); } catch (e) { }
++ }
++ function judgeCandle(a, tf, tg) {
++   const B = BARS[a], bar = B && B.p === tf * 60 ? B.m.get(tg / 1000) : null;
++   if (bar) return { t: tg, o: bar[0], h: bar[1], l: bar[2], c: bar[3] };
++   return closed(a, tf).find(x => x.t === tg) || null;
++ }
++ function parseDeals(j) { ... b.res = { win: profit > 0, pl: profit, rid } ... je.bpl += profit ... }
+  function placeOrder(asset, dir, amount) {
++   const id = Date.now() % 100000000;
+-   ... { gsbCmd: 'order', ..., id: Date.now() % 100000000 }
++   ... { gsbCmd: 'order', ..., id }
++   return id;
+  }
+  function cycleDone() {
++   const done = AT && AT.a;
+    AT = ATQ.length ? ATQ.shift() : { ... };
++   if (done) dropSub(done);
+  }
+  // stepTrade placed branch
++   const je = S.jr.find(x => x.a === b.a && x.tf === b.tf && x.tg === b.tg0);
++   if (b.res) { /* broker settled this order: win -> done, loss -> gale */ }
+-   const cs = closed(b.a, b.tf), c = cs.find(x => x.t === b.tg);
++   const c = judgeCandle(b.a, b.tf, b.tg);
++   if (!c) { reqHist(b.a, true); if (now > b.tg + b.tf * 60000 + 45000) { ... } }
+  // message handler
+-   if (!catalog(m.j)) walk(m.j);
++   if (!catalog(m.j) && !parseDeals(m.j)) walk(m.j);
+  // autoTrade / ui
++   if (AT.st) ensureSub(AT.a); ATQ.forEach(b => ensureSub(b.a));
++   subsCleanup();
+```
+
+### Fixed
+- Auto trade on a Market-scanned pair no longer stalls when the pair is not the visible chart: it is streamed, its candles form off-chart, and the broker's own deal result drives the gale even if no candle is ever parsed. The "no candle for the placed trade" early-out now only fires after close + 45 s and after a forced history request.
+
+---
+
+## [1.13.6] - 2026-12-06
+
+### Fixed
+- **Skip rule held a pair after a trade was over.** With "Skip signals during a gale cycle" (`S.skp`) on, `signalBlocked()` blocked a pair for a fixed `(gale + 3)` candles from the entry, regardless of the trade's outcome. A placed entry whose candle never forms (an unstreamed Market pair) therefore kept the pair skipped until that tail expired, even after the trade had effectively finished — so the pair missed the next signal. The rule now blocks only while a genuinely pending option candle is open: a pending gale's candle from the journal (`e.nx.ts`) or the live `AT`/`ATQ` cycle's current candle. A settled, won, or unjudged entry is released as soon as its own candle closes, and the pair can take the next signal immediately.
+
+### Code changes
+```diff
+  function signalBlocked(a, tf, tg, now) {
+    if (!S.skp) return false;
+    const st = tf * 60000;
+    if (S.jr.some(e => !e.r && e.a === a && e.tf === tf && e.tg !== tg
+      && tg < e.tg + (e.g + 1) * st && e.tg < tg + (S.gale + 1) * st
+-     && now < e.tg + (e.g + 3) * st)) return true;
+-   if (AT.st && AT.a === a && AT.tf === tf && AT.tg !== tg && now < AT.tg + (AT.g + 3) * st) return true;
+-   return ATQ.some(b => b.a === a && b.tf === tf && b.tg !== tg && now < b.tg + (b.g + 3) * st);
++     && e.nx && e.nx.k > 0 && now < e.nx.ts + st)) return true;      // only a gale that is actually pending, never the settled entry candle
++   if (AT.st && AT.a === a && AT.tf === tf && AT.tg !== tg && now < AT.tg + st) return true;   // block only while the candle being traded is open
++   return ATQ.some(b => b.a === a && b.tf === tf && b.tg !== tg && now < b.tg + st);
+  }
+```
+
+### Tests
+- Added G1–G3 to `tests/extension/browser.test.mjs`: a missing-candle entry releases the pair after its candle closes; a confirmed loss still holds the pair through the pending gale candle; a winning entry releases the pair for the next signal.
+
 ## [1.13.5] - 2026-12-06
 
 ### Added
