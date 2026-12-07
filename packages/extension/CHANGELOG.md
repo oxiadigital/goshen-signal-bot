@@ -1,3 +1,37 @@
+## [1.13.8] - 2026-12-07
+
+### Removed
+- **Broker-deal judging (reverted).** The v1.13.7 broker-result path was removed: `parseDeals()`, `isDeal`, the `DEALIDS` dedupe set, the `requestId` on `placeOrder`, `b.res`/`b.rid`, `je.rid`/`je.broker`/`je.bpl`, and the `resolveAll()` broker skip are gone. Trades are judged by candles again. The broker can flag a tab that issues too many socket commands and blacklist the account; the broker-judge path is removed to keep the request surface minimal.
+
+### Added
+- **Request pressure guard.** Background subscriptions are now bounded: `SUB_CAP = 12` concurrent off-chart pairs and `SUB_GAP = 1500 ms` between new subscriptions (`ensureSub`). A placed trade with no candle asks for history **once per cycle** (`b.hr`) instead of on every 500 ms tick, on top of `reqHist`'s existing ≥ 900 ms / 5-per-30 s throttle.
+
+### Code changes
+```diff
+- function parseDeals(j) { ... b.res = ... je.broker = ... }
+- addEventListener('message', ... if (!catalog(m.j) && !parseDeals(m.j)) walk(m.j));
++ addEventListener('message', ... if (!catalog(m.j)) walk(m.j));
+- function placeOrder(...) { const id = ...; ...; return id; }
++ function placeOrder(...) { ... postMessage({ gsbCmd: 'order', ..., id: Date.now() % 100000000 }); }
+- if (b.res) { /* broker win/loss -> gale */ }
+- if (e.r || e.broker) return;
++ if (e.r) return;
++ const SUB_CAP = 12, SUB_GAP = 1500; let subAt = 0;
+  function ensureSub(code) {
+    if (!code || code === act || code === S.asset || SUBS.has(code)) return;
+    if (!lastMax) return;
++   if (SUBS.size >= SUB_CAP) return;
++   if (Date.now() - subAt < SUB_GAP) return;
++   subAt = Date.now();
+    subMsg(code); SUBS.add(code);
+  }
+  // stepTrade placed branch
+-   reqHist(b.a, true);
++   if (!b.hr) { b.hr = 1; reqHist(b.a, true); }
+```
+
+---
+
 ## [1.13.7] - 2026-12-07
 
 ### Added

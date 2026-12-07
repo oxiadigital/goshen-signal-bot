@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Goshen Signal Bot",
-  "version": "1.13.7",
+  "version": "1.13.8",
   "description": "Reads the broker's own price ticks (OTC included), builds candles, shows entry signals with a gale plan, scans the market, and can place the broker's own orders.",
   "permissions": ["storage", "clipboardWrite"],
   "host_permissions": ["http://localhost/*", "http://127.0.0.1/*", "https://openfeed.oxia.digital/*"],

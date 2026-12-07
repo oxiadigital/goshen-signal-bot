@@ -386,45 +386,17 @@ try {
   chk('H1 a traded market pair is subscribed so its candles form off-chart', H.scanned === 1 && H.subsHas === true, H);
   chk('H2 a finished cycle unsubscribes the pair, leaving the chart asset alone', H.unscanned === 1 && H.after === false, H);
 
-  /* I: broker deal frames are authoritative. A closed deal is matched to the live cycle by
-     requestId and judges it even when no candle ever forms for the pair. */
-  const I1 = await run(`(() => {
-    off = 0; S.tf = 1; S.ab = false;
-    const a = 'NZDUSD_otc', tg = Math.floor(Date.now() / 60000) * 60000 - 60000;
-    S.jr = [{ a: a, tf: 1, tg: tg, g: 1, st: 1, mu: 2.2, py: 92, d: 1, sm: 0, lg: tg, pk: 0, sent: true, r: '', ev: [] }];
-    AT = { a: a, tf: 1, d: 1, k: 0, tg: tg, tg0: tg, g: 1, stake: 1, mult: 2.2, sm: 0, st: 'placed', rf: 0, rid: 5550001, msg: '' };
-    ATQ = []; BARS[a] = { p: 60, m: new Map() }; BV[a] = (BV[a] || 0) + 1; CC = {};
-    const hit = parseDeals([{ asset: a, requestId: 5550001, profit: -1, closePrice: 1.23, id: 9001, command: 0, openTimestamp: Math.floor(tg / 1000) }]);
-    const deal = { win: AT.res && AT.res.win, pl: S.jr[0].pl, broker: S.jr[0].broker, rid: S.jr[0].rid };
-    stepTrade(AT, srv(), true);
-    return { hit, deal, k: AT.k, st: AT.st, nx: S.jr[0].nx && S.jr[0].nx.k };
+  const H3 = await run(`(() => {
+    off = 0; S.tf = 1; act = 'EURUSD_otc'; S.asset = 'EURUSD_otc'; lastMax = Date.now();
+    SUBS.clear(); const cmds = [], orig = window.postMessage;
+    window.postMessage = function (m, t) { if (m && m.gsbCmd) cmds.push(m); return orig.call(window, m, t); };
+    for (let i = 0; i < 12; i++) SUBS.add('CAP' + i + '_otc');
+    ensureSub('CAPNEW_otc');                                     // at the cap: must not subscribe
+    const capped = cmds.filter(m => m.code === 'CAPNEW_otc').length;
+    window.postMessage = orig; SUBS.clear();
+    return { capped, size: SUBS.size };
   })()`);
-  chk('I1 a closed broker deal is matched to the live cycle by requestId', I1.hit === true && I1.deal.win === false && I1.deal.pl === -1 && I1.deal.broker === 1 && I1.deal.rid === 5550001, I1);
-  chk('I2 the broker loss arms the next gale with no candle on the pair', I1.k === 1 && I1.st === 'armed' && I1.nx === 1, I1);
-
-  const I3 = await run(`(() => {
-    off = 0; S.tf = 1; S.ab = false;
-    const a = 'GBPUSD_otc', tg = Math.floor(Date.now() / 60000) * 60000 - 60000;
-    S.jr = [{ a: a, tf: 1, tg: tg, g: 1, st: 1, mu: 2.2, py: 92, d: 1, sm: 0, lg: tg, pk: 1, sent: true, r: '', ev: [] }];
-    AT = { a: a, tf: 1, d: 1, k: 1, tg: tg, tg0: tg, g: 1, stake: 1, mult: 2.2, sm: 0, st: 'placed', rf: 0, rid: 5550002, msg: '' };
-    ATQ = []; BARS[a] = { p: 60, m: new Map() };
-    parseDeals([{ asset: a, requestId: 5550002, profit: 0.92, closePrice: 1.31, id: 9002, command: 1, openTimestamp: Math.floor(tg / 1000) }]);
-    stepTrade(AT, srv(), true);
-    return { r: S.jr[0].r, pl: S.jr[0].pl, st: AT.st };
-  })()`);
-  chk('I3 a broker win closes the cycle and records the net P/L', I3.r === 'G1' && I3.pl === 0.92 && I3.st === '', I3);
-
-  const I4 = await run(`(() => {
-    off = 0; S.tf = 1; S.ab = false;
-    const a = 'EURGBP_otc', tg = Math.floor(Date.now() / 60000) * 60000 - 60000;
-    BARS[a] = { p: 60, m: new Map([[tg / 1000, [1.0, 1.2, 0.9, 1.1]]]) }; BV[a] = (BV[a] || 0) + 1; CC = {};
-    S.jr = [{ a: a, tf: 1, tg: tg, g: 1, st: 1, mu: 2.2, py: 92, d: 1, sm: 0, lg: tg, pk: 1, sent: true, r: '', broker: 1, ev: [] }];
-    AT = { a: '', tf: 1, d: 0, k: 0, tg: 0, st: '', rf: 0, msg: '' }; ATQ = [];
-    off = (tg + 61000) - Date.now();
-    resolveAll();
-    return { r: S.jr[0].r };
-  })()`);
-  chk('I4 resolveAll never overrides a broker-owned result with candles', I4.r === '', I4);
+  chk('H3 the subscription pressure guard caps concurrent background pairs', H3.capped === 0, H3);
 
   if (pageErrors.length) console.log('page console errors:', pageErrors.slice(0, 8));
 } catch (e) {

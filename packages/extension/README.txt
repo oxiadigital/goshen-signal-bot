@@ -1,4 +1,4 @@
-GOSHEN SIGNAL BOT - Chrome extension (v1.13.7)
+GOSHEN SIGNAL BOT - Chrome extension (v1.13.8)
 
 INSTALL
 1. Unzip this folder.

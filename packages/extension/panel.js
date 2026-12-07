@@ -1,7 +1,7 @@
 /* Goshen Signal Bot panel: tick -> candle builder, signal engine, gale plan, verified journal.
    It sends broker orders only when Auto trade is enabled by the user (Signal tab, Add signal, or Auto trade signal). */
 var S = { asset: 'auto', tf: 1, lead: 1, gale: 0, stake: 1, mult: 2.2, pay: 92, minq: 'medium', auto: true, skp: false, min: false, ab: false, ac: false, slLoss: 0, slProfit: 0, maxTrade: 0, xst: true, x7: true, x20: false, sg: false, tz: 'auto', tab: 'sig', pos: null, shareP2p: false, p2pUrl: 'https://openfeed.oxia.digital', extId: '', jr: [] };
-var DB = {}, BARS = {}, AS = {}, CAT = {}, CATT = {}, off = 0, lastMax = 0, nT = 0, act = '', LV = null, lastB = -1, dirty = {}, sh = null, evs = new Set(), t0 = Date.now(), optKey = '', selLock = 0, sawChafor = false, swDone = false, SUBS = new Set(), DEALIDS = new Set();
+var DB = {}, BARS = {}, AS = {}, CAT = {}, CATT = {}, off = 0, lastMax = 0, nT = 0, act = '', LV = null, lastB = -1, dirty = {}, sh = null, evs = new Set(), t0 = Date.now(), optKey = '', selLock = 0, sawChafor = false, swDone = false, SUBS = new Set();
 var AT = { a: '', tf: 0, d: 0, k: 0, tg: 0, st: '', rf: 0, msg: '' }, ATQ = [], ATRUN = { base: 0, baseN: 0, stopped: false, why: '' }, SCAN = { on: false, q: [], i: 0, res: {}, ign: new Set(), wait: 0, round: 0, busy: false, hit: false }, tab = 'sig', tfSynced = false, mktSel = '', mktT = 0, mktTimer = null, mktNote = '', mktB = -1, jrClearedAt = 0, atSig = '';
 var tzOffMin = null, tzIana = '', lastTzCheck = 0, histReq = {};
 var DBV = {}, BV = {}, CC = {}, rescanT = 0, tzTries = 0;          // candle-cache versions, debounced rescan timer, timezone-probe counter
@@ -287,39 +287,7 @@ function catalog(j) {                                            // updateAssets
   if (Object.keys(m).length < 5) return false;
   CAT = m; CATT = t; return true;
 }
-const isDeal = x => !!x && typeof x === 'object' && typeof x.closePrice === 'number' && typeof x.asset === 'string';
-function parseDeals(j) {                                         // broker order/deal frames: judge trades from the broker, not only candles
-  let deals = null;
-  if (Array.isArray(j)) { const ds = j.filter(isDeal); if (ds.length) deals = ds; }
-  else if (j && Array.isArray(j.deals)) { const ds = j.deals.filter(isDeal); if (ds.length) deals = ds; }
-  if (!deals) return false;
-  let hit = false;
-  deals.forEach(dl => {
-    if (dl.closePrice === 0) return;                             // an open order (projected profit), not a result yet
-    const did = dl.id != null ? 'i' + dl.id : [dl.asset, dl.requestId, dl.openTimestamp, dl.closePrice, dl.profit].join('|');
-    if (DEALIDS.has(did)) return;                                // the broker may repeat a closed deal; never double-count it
-    DEALIDS.add(did); if (DEALIDS.size > 1000) DEALIDS.clear();
-    const rid = typeof dl.requestId === 'number' ? dl.requestId : null;
-    const profit = typeof dl.profit === 'number' ? dl.profit : 0;
-    if (profit === 0) return;                                    // refund/flat: leave it to the candle path
-    let b = null;                                                // the live cycle this order belongs to
-    if (rid != null) b = (AT && AT.rid === rid) ? AT : (ATQ.find(x => x.rid === rid) || null);
-    if (b) { b.res = { win: profit > 0, pl: profit, rid, dealId: dl.id }; hit = true; }
-    let je = null;                                               // the journal entry to keep its P/L honest
-    if (rid != null) je = S.jr.find(x => x.rid === rid) || null;
-    if (!je && typeof dl.openTimestamp === 'number') {
-      const ot = dl.openTimestamp * 1000;
-      je = S.jr.find(x => x.a === dl.asset && !x.r && Math.abs(x.tg - ot) < 3000) || null;
-    }
-    if (je) {
-      je.broker = 1; if (rid != null && je.rid == null) je.rid = rid; je.dealId = dl.id;
-      je.bpl = +(((je.bpl || 0) + profit)).toFixed(2); je.pl = je.bpl;
-      save(); hit = true;
-    }
-  });
-  return hit;
-}
-addEventListener('message', e => { const m = e.data; if (!m || m.gsb !== 1) return; if (m.ev) evs.add(m.ev); if (!catalog(m.j) && !parseDeals(m.j)) walk(m.j); });
+addEventListener('message', e => { const m = e.data; if (!m || m.gsb !== 1) return; if (m.ev) evs.add(m.ev); if (!catalog(m.j)) walk(m.j); });
 function tickCandles(a, tfm) {
   const st = tfm * 60000, t = DB[a]; if (!t) return [];
   if (dirty[a]) { t.sort((x, y) => x[0] - y[0]); if (t.length > 40000) t.splice(0, t.length - 40000); dirty[a] = 0; }
@@ -372,7 +340,7 @@ function galeDecision(cs, dir, firstTs, ts) {                    // smart gale: 
 function resolveAll() {
   let ch = 0; const memo = {}, now = srv();
   S.jr.forEach(e => {
-    if (e.r || e.broker) return;                                 // already settled, or the broker owns this trade's result
+    if (e.r) return;
     const st = e.tf * 60000, key = e.a + '|' + e.tf;
     const cs = memo[key] || (memo[key] = closed(e.a, e.tf)), by = memo[key + 'm'] || (memo[key + 'm'] = Object.fromEntries(cs.map(x => [x.t, x])));
     const cap = e.pk == null ? null : +e.pk;                       // highest level auto trade actually placed (null = journal-only simulation)
@@ -782,9 +750,7 @@ function switchAsset(code, keepLV = false) {                   // asked by the u
 }
 function accDemo() { try { const t = (document.querySelector('.right-block__item') || {}).textContent || ''; return /demo/i.test(t) ? 1 : 0; } catch (e) { return 0; } }
 function placeOrder(asset, dir, amount) {
-  const id = Date.now() % 100000000;                            // echoed back by the broker as requestId
-  try { window.postMessage({ gsbCmd: 'order', code: asset, amount: +amount.toFixed(2), action: dir > 0 ? 'call' : 'put', isDemo: accDemo(), id }, '*'); } catch (e) { }
-  return id;
+  try { window.postMessage({ gsbCmd: 'order', code: asset, amount: +amount.toFixed(2), action: dir > 0 ? 'call' : 'put', isDemo: accDemo(), id: Date.now() % 100000000 }, '*'); } catch (e) { }
 }
 function jrNet() { return S.jr.reduce((a, e) => a + (e.r && e.r !== '?' ? (e.pl || 0) : 0), 0); }
 function atNet() { return jrNet() - ATRUN.base; }                          // auto-trade session P/L since it was switched on
@@ -840,14 +806,13 @@ function stepTrade(b, now, primary) {
         return;
       }
       const amount = b.stake * Math.pow(b.mult, b.k);
-      const rid = placeOrder(b.a, b.d, amount);
+      placeOrder(b.a, b.d, amount);
       ensureSub(b.a);                                              // keep the pair streaming while its cycle is live
       const je = S.jr.find(x => x.a === b.a && x.tf === b.tf && x.tg === b.tg0 && !x.r);
       if (je) {
         if (b.k === 0 && je.pk == null) { je.ev = []; je.nx = undefined; }   // first real order: drop any journal-only simulation
-        je.sent = true; je.pk = b.k; je.rid = rid; save();
+        je.sent = true; je.pk = b.k; save();
       }
-      b.rid = rid; b.res = null;
       b.st = 'placed'; b.msg = `${b.d > 0 ? 'CALL' : 'PUT'} ${amount.toFixed(2)} @ ${fm(b.tg)}${b.k ? ' · gale ' + b.k : ''}`;
     } else if (now > b.tg + win + 5000) {
       const stale = !live, label = (b.k ? 'G' + b.k : 'entry');
@@ -863,31 +828,9 @@ function stepTrade(b, now, primary) {
   }
   if (b.st === 'placed') {
     const je = S.jr.find(x => x.a === b.a && x.tf === b.tf && x.tg === b.tg0);
-    if (b.res) {                                                   // the broker settled this order: trust it over candles
-      const r = b.res; b.res = null;
-      if (r.win) {
-        if (je) { je.r = b.k ? 'G' + b.k : 'W'; je.pl = je.bpl; je.broker = 1; save(); }
-        if (primary) { cycleDone(); if (!AT.st) AT.msg = 'won'; } else b.done = true;
-        return;
-      }
-      if (b.k < b.g) {                                             // loss: gale k+1, direction from whatever candles exist
-        if (ATRUN.stopped) { if (je) { je.r = 'L'; je.pl = je.bpl; save(); } if (primary) { cycleDone(); if (!AT.st) AT.msg = 'stopped: ' + ATRUN.why; } else b.done = true; return; }
-        const nextTs = b.tg + b.tf * 60000, cs = closed(b.a, b.tf);
-        let dec = (b.sm && cs.length) ? galeDecision(cs, b.d, b.tg0, nextTs) : { act: 'same', d: b.d };
-        if (dec.act === 'skip') { if (je) { je.r = 'L'; je.pl = je.bpl; save(); } if (primary) { cycleDone(); if (!AT.st) AT.msg = 'smart gale: gale skipped (insurance)'; } else b.done = true; return; }
-        if (dec.act === 'flip') b.d = dec.d;
-        b.k++; b.tg = nextTs; b.st = 'armed'; b.rid = null;
-        if (je) { je.nx = { k: b.k, ts: b.tg, act: dec.act, d: b.d, s: +(b.stake * Math.pow(b.mult, b.k)).toFixed(2), conf: 0 }; save(); }
-        b.msg = `Gale ${b.k} armed ${b.d > 0 ? 'CALL' : 'PUT'} @ ${fm(b.tg)}${dec.act === 'flip' ? ' (rollover)' : ''}`;
-        return;
-      }
-      if (je) { je.r = 'L'; je.pl = je.bpl; save(); }              // cap reached: the cycle lost
-      if (primary) { cycleDone(); if (!AT.st) AT.msg = 'lost: gale cap'; } else b.done = true;
-      return;
-    }
     const c = judgeCandle(b.a, b.tf, b.tg);
     if (!c) {
-      reqHist(b.a, true);                                          // re-ask for bars while a subscription is still warming up
+      if (!b.hr) { b.hr = 1; reqHist(b.a, true); }                 // ask once per cycle, never in a loop
       if (now > b.tg + b.tf * 60000 + 45000) {                     // the candle never showed up: stop waiting so the queue can advance
         if (je) { je.r = '?'; je.pl = 0; save(); }
         if (primary) { cycleDone(); AT.msg = 'no candle for the placed trade · continuing'; } else b.done = true;
@@ -909,7 +852,7 @@ function stepTrade(b, now, primary) {
         return;
       }
       if (dec.act === 'flip') b.d = dec.d;                         // smart gale rollover: the trend turned, gale on the other side
-      b.k++; b.tg = nextTs; b.st = 'armed'; b.rid = null;
+      b.k++; b.tg = nextTs; b.st = 'armed';
       b.msg = `Gale ${b.k} armed ${b.d > 0 ? 'CALL' : 'PUT'} @ ${fm(b.tg)}${dec.act === 'flip' ? ' (rollover)' : ''}`;
     } else { if (primary) cycleDone(); else b.done = true; }
   }
@@ -965,10 +908,14 @@ function subMsg(code) {                                          // subscribe a 
   const time = mn > 0 && nowSec - mx <= 600 ? mn : nowSec;
   try { window.postMessage({ gsbCmd: 'scan', code, time, offset: histOff(), index: Date.now() }, '*'); } catch (e) { }
 }
+const SUB_CAP = 12, SUB_GAP = 1500;                              // pressure guard: bounded concurrent background subscriptions
+var subAt = 0;
 function ensureSub(code) {                                       // stream a traded pair so its entry/gale candles form off-chart
   if (!code || code === act || code === S.asset || SUBS.has(code)) return;
   if (!lastMax) return;                                          // the socket has not proven live yet: retry on the next tick
-  subMsg(code); SUBS.add(code);
+  if (SUBS.size >= SUB_CAP) return;                              // never pile up subscriptions the broker may flag as abuse
+  if (SUBS.size && Date.now() - subAt < SUB_GAP) return;         // spread extra subscriptions out instead of bursting
+  subAt = Date.now(); subMsg(code); SUBS.add(code);
 }
 function dropSub(code) {                                         // release a pair we subscribed once nothing needs it
   if (!code || !SUBS.has(code)) return;
