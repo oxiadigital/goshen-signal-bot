@@ -1,3 +1,53 @@
+## [1.13.9] - 2026-12-07
+
+### Added
+- **Broker-deal judging restored (passive).** The broker's closed-deal frames settle the live `AT`/`ATQ` order exactly and immediately: win → the cycle is done, loss → the next gale is armed, with the net P/L accumulated on the journal entry. `parseDeals()` only reads frames already pushed by `hook.js` (it sends nothing), dedupes by deal `id`, matches `requestId` against the live cycle or falls back to `openTimestamp`, and skips `closePrice == 0` (still-open) and zero-profit deals (left to the candle path).
+- **3-minute judging window with bounded refreshes.** A placed trade with no candle now keeps judging for `max(3 min, (gale + 2) · tf + 30 s)` and requests graph history at most **4 times, ~35 s apart** (`b.hr = {n, t}`) instead of being abandoned at close + 45 s. The journal give-up window (`?`) in `resolveAll()` uses the same span.
+- **Hybrid journal-only history.** When a journal-only signal's level candle is missing and already closed, `resolveAll()` pulls that pair's graph history once per `(entry, level)` (`e.hr[ts]`) and judges from the returned bars — no persistent subscription for journal pairs.
+- **Global request gate.** `reqOk()` allows at most `REQ_MAX = 12` background socket sends per `REQ_WIN = 10000 ms`, applied to `subMsg` (`scan`), `dropSub` (`unscan`) and `reqHist` (`hist`). `SUB_CAP` raised `12 → 20`.
+
+### Changed
+- `ensureSub()` adds a pair to `SUBS` only when `subMsg()` actually sent; `dropSub()` deletes/`unscan`s only when the gate allows, otherwise it retries from `subsCleanup()`. Scanner `keepSub` now calls `reqHist(code, true)` directly, so a pair at the subscription cap still refreshes its history.
+- `journalTick()` (from `ui()`) resolves journal-only entries every ~1 s even with Auto trade off, so the 3-min window is honoured without the trader.
+
+### Code changes
+```diff
++ function isDeal(x) { ... }
++ function parseDeals(j) { ... b.res = { win, pl, rid, dealId }; ... je.broker = 1; je.bpl += profit; }
++ addEventListener('message', ... if (!catalog(m.j) && !parseDeals(m.j)) walk(m.j));
++ function placeOrder(...) { const id = Date.now() % 100000000; ...; return id; }
++ if (b.res) { ... win -> cycleDone ; loss -> arm gale(nextTs) ... }
+  // resolveAll
+- if (e.r) return;
++ if (e.r || e.broker) return;
++ if (now > ts + st && ts > 0) {
++   e.hr = e.hr || {};
++   if (!e.hr[ts] && reqHist(e.a, true)) e.hr[ts] = 1;
++ }
++ const win = Math.max(180000, (e.g + 2) * st + 30000);
++ if (now > e.tg + win) { e.r = '?'; e.pl = 0; ch = 1; }
+- if (now > e.tg + (e.g + 8) * st) { e.r = '?'; ... }
+  // stepTrade placed branch
+- if (!b.hr) { b.hr = 1; reqHist(b.a, true); }
+- if (now > b.tg + b.tf * 60000 + 45000) { ... '?' ... }
++ const win = Math.max(180000, (b.g + 2) * b.tf * 60000 + 30000);
++ b.hr = b.hr || { n: 0, t: 0 };
++ if (b.hr.n < 4 && now - b.hr.t > 35000 && reqHist(b.a, true)) { b.hr.n++; b.hr.t = now; }
++ if (now > b.tg + win) { ... '?' ... }
++ const REQ_MAX = 12, REQ_WIN = 10000;
++ function reqOk() { ... }
+  function reqHist(...) { ...; if (!reqOk()) return false; ... }
++ const SUB_CAP = 20, SUB_GAP = 1500;
+  function ensureSub(code) { ...; if (!subMsg(code)) return; subAt = Date.now(); SUBS.add(code); }
+  function dropSub(code) { ...; if (!reqOk()) return; SUBS.delete(code); postMessage({ gsbCmd: 'unscan', code }); }
++ function journalTick() { ... resolveAll() every 1 s when Auto trade is off ... }
+- if (keepSub(code)) { ... ensureSub(code) ... else reqHist(code, true); }
++ if (keepSub(code)) reqHist(code, true);
+```
+
+### Tests
+- Restored I1–I4 (broker win/loss/gale-win/unrelated) and added J1–J4 (3-min window, journal-only history without a subscription, history not bound by the sub cap, 12-send global gate); H3 now checks `SUB_CAP = 20`. `npm run test:extension` → **25/25 PASS**.
+
 ## [1.13.8] - 2026-12-07
 
 ### Removed

@@ -1,4 +1,4 @@
-/*
+﻿/*
   Goshen extension browser tests.
 
   Loads the real unpacked extension (packages/extension) in Chromium, then drives the
@@ -390,13 +390,114 @@ try {
     off = 0; S.tf = 1; act = 'EURUSD_otc'; S.asset = 'EURUSD_otc'; lastMax = Date.now();
     SUBS.clear(); const cmds = [], orig = window.postMessage;
     window.postMessage = function (m, t) { if (m && m.gsbCmd) cmds.push(m); return orig.call(window, m, t); };
-    for (let i = 0; i < 12; i++) SUBS.add('CAP' + i + '_otc');
+    for (let i = 0; i < 20; i++) SUBS.add('CAP' + i + '_otc');
     ensureSub('CAPNEW_otc');                                     // at the cap: must not subscribe
     const capped = cmds.filter(m => m.code === 'CAPNEW_otc').length;
     window.postMessage = orig; SUBS.clear();
     return { capped, size: SUBS.size };
   })()`);
-  chk('H3 the subscription pressure guard caps concurrent background pairs', H3.capped === 0, H3);
+  chk('H3 the subscription pressure guard caps concurrent background pairs at 20', H3.capped === 0, H3);
+
+  /* I: broker deal frames settle the live cycle directly (win/loss), independent of candle data. */
+  const I1 = await run(`(() => {
+    off = 0; S.ab = false; DEALIDS.clear();
+    const a = 'EURUSD_otc', tg = Math.floor(Date.now() / 60000) * 60000;
+    S.jr = [{ a: a, tf: 1, tg: tg, g: 1, st: 1, mu: 2.2, py: 92, d: 1, sm: 0, lg: tg, ev: [], r: '', rid: 501 }];
+    AT = { a: a, tf: 1, d: 1, k: 0, tg: tg, tg0: tg, g: 1, stake: 1, mult: 2.2, sm: 0, st: 'placed', rf: 0, msg: '', rid: 501, res: null };
+    ATQ = [];
+    const hit = parseDeals({ profit: 0.92, requestId: 501, deals: [{ profit: 0.92, asset: a, command: 'call', amount: 1, requestId: 501, openTimestamp: tg / 1000, closePrice: 1.2345, id: 'D501' }] });
+    stepTrade(AT, srv(), true);
+    return { hit: hit, r: S.jr[0].r, pl: S.jr[0].pl, broker: S.jr[0].broker };
+  })()`);
+  chk('I1 a closed winning deal resolves the placed entry as a win', I1.hit === true && I1.r === 'W' && I1.pl === 0.92 && I1.broker === 1, I1);
+
+  const I2 = await run(`(() => {
+    off = 0; S.ab = false; DEALIDS.clear(); ATRUN.stopped = false;
+    const a = 'EURUSD_otc', tg = Math.floor(Date.now() / 60000) * 60000;
+    S.jr = [{ a: a, tf: 1, tg: tg, g: 1, st: 1, mu: 2.2, py: 92, d: 1, sm: 0, lg: tg, ev: [], r: '', rid: 502, pk: 0 }];
+    AT = { a: a, tf: 1, d: 1, k: 0, tg: tg, tg0: tg, g: 1, stake: 1, mult: 2.2, sm: 0, st: 'placed', rf: 0, msg: '', rid: 502, res: null };
+    ATQ = [];
+    parseDeals({ deals: [{ profit: -1, asset: a, command: 'call', amount: 1, requestId: 502, openTimestamp: tg / 1000, closePrice: 1.0, id: 'D502' }] });
+    stepTrade(AT, srv(), true);
+    return { k: AT.k, st: AT.st, r: S.jr[0].r, nxk: S.jr[0].nx && S.jr[0].nx.k };
+  })()`);
+  chk('I2 a closed losing deal arms the next gale instead of waiting for candles', I2.k === 1 && I2.st === 'armed' && I2.r === '' && I2.nxk === 1, I2);
+
+  const I3 = await run(`(() => {
+    off = 0; S.ab = false; DEALIDS.clear();
+    const a = 'EURUSD_otc', tg = Math.floor(Date.now() / 60000) * 60000;
+    S.jr = [{ a: a, tf: 1, tg: tg, g: 2, st: 1, mu: 2.2, py: 92, d: 1, sm: 0, lg: tg, ev: [], r: '', rid: 503, pk: 1, bpl: -1 }];
+    AT = { a: a, tf: 1, d: 1, k: 1, tg: tg, tg0: tg, g: 2, stake: 1, mult: 2.2, sm: 0, st: 'placed', rf: 0, msg: '', rid: 503, res: null };
+    ATQ = [];
+    parseDeals({ deals: [{ profit: 1.84, asset: a, command: 'call', amount: 2.2, requestId: 503, openTimestamp: tg / 1000, closePrice: 1.3, id: 'D503' }] });
+    stepTrade(AT, srv(), true);
+    return { r: S.jr[0].r, pl: S.jr[0].pl, broker: S.jr[0].broker };
+  })()`);
+  chk('I3 a gale win is recorded as G1 with the broker net P/L', I3.r === 'G1' && I3.pl === 0.84 && I3.broker === 1, I3);
+
+  const I4 = await run(`(() => {
+    off = 0; S.ab = false; DEALIDS.clear();
+    const a = 'EURUSD_otc', tg = Math.floor(Date.now() / 60000) * 60000;
+    S.jr = [{ a: a, tf: 1, tg: tg, g: 1, st: 1, mu: 2.2, py: 92, d: 1, sm: 0, lg: tg, ev: [], r: '', rid: 504 }];
+    AT = { a: a, tf: 1, d: 1, k: 0, tg: tg, tg0: tg, g: 1, stake: 1, mult: 2.2, sm: 0, st: 'placed', rf: 0, msg: '', rid: 504, res: null };
+    ATQ = [];
+    const hit = parseDeals({ deals: [{ profit: 5, asset: 'OTHER_otc', command: 'call', amount: 1, openTimestamp: (tg - 600000) / 1000, closePrice: 1.1, id: 'D504' }] });
+    stepTrade(AT, srv(), true);
+    return { hit: hit, res: AT.res, r: S.jr[0].r, st: AT.st };
+  })()`);
+  chk('I4 an unrelated deal does not settle the live cycle', I4.hit === false && I4.res === null && I4.r === '' && I4.st === 'placed', I4);
+  /* J: the 3-minute judging window + bounded history pressure + global request gate. */
+  const J1 = await run(`(() => {
+    off = 0; S.ab = false; S.jr = []; delete BARS['NZDUSD_otc']; delete DB['NZDUSD_otc'];
+    const a = 'NZDUSD_otc', tg = Math.floor(Date.now() / 60000) * 60000;
+    S.jr = [{ a: a, tf: 1, tg: tg, g: 1, st: 1, mu: 2.2, py: 92, d: 1, sm: 0, lg: tg, ev: [], r: '' }];
+    AT = { a: a, tf: 1, d: 1, k: 0, tg: tg, tg0: tg, g: 1, stake: 1, mult: 2.2, sm: 0, st: 'placed', rf: 0, msg: '', rid: 601, res: null, hr: null };
+    ATQ = []; histReq = {};
+    off = (tg + 62000) - Date.now();                             // candle closed, still inside the 3-min window
+    stepTrade(AT, srv(), true);
+    const early = { st: AT.st, r: S.jr[0].r, n: AT.hr && AT.hr.n };
+    off = (tg + 211000) - Date.now();                            // past max(3 min, (1+2)Â·min + 30 s) = 210 s
+    stepTrade(AT, srv(), true);
+    return { early: early, lateR: S.jr[0].r };
+  })()`);
+  chk('J1 a placed trade keeps judging for 3 min, then gives up with ?', J1.early.st === 'placed' && J1.early.r === '' && J1.early.n >= 1 && J1.lateR === '?', J1);
+
+  const J2 = await run(`(() => {
+    off = 0; S.ab = false; S.tf = 1; delete BARS['USDCAD_otc']; delete DB['USDCAD_otc'];
+    const a = 'USDCAD_otc', tg = Math.floor(Date.now() / 60000) * 60000;
+    S.jr = [{ a: a, tf: 1, tg: tg, g: 0, st: 1, mu: 2.2, py: 92, d: 1, sm: 0, lg: tg, pk: null, ev: [], r: '' }];
+    SUBS.clear(); histReq = {}; reqLog.length = 0;
+    const cmds = [], orig = window.postMessage;
+    window.postMessage = function (m, t) { if (m && m.gsbCmd) cmds.push(m); return orig.call(window, m, t); };
+    off = (tg + 61000) - Date.now();                             // the level candle has closed, no bars cached
+    resolveAll();
+    const hist1 = cmds.filter(m => m.gsbCmd === 'hist' && m.code === a).length, sub1 = SUBS.has(a);
+    resolveAll();
+    const hist2 = cmds.filter(m => m.gsbCmd === 'hist' && m.code === a).length;
+    window.postMessage = orig; SUBS.clear(); histReq = {};
+    return { hist1, hist2, sub1, r: S.jr[0].r };
+  })()`);
+  chk('J2 a journal-only pair pulls history once per level without a subscription', J2.hist1 === 1 && J2.hist2 === 1 && J2.sub1 === false && J2.r === '', J2);
+
+  const J3 = await run(`(() => {
+    S.tf = 1; reqLog.length = 0; histReq = {}; SUBS.clear();
+    for (let i = 0; i < 20; i++) SUBS.add('FILL' + i + '_otc');
+    const cmds = [], orig = window.postMessage;
+    window.postMessage = function (m, t) { if (m && m.gsbCmd) cmds.push(m); return orig.call(window, m, t); };
+    const ok = reqHist('STILLFETCH_otc', true);
+    window.postMessage = orig; SUBS.clear(); histReq = {};
+    return { ok: ok, hist: cmds.filter(m => m.gsbCmd === 'hist' && m.code === 'STILLFETCH_otc').length };
+  })()`);
+  chk('J3 history re-requests are not blocked by the subscription cap', J3.ok === true && J3.hist === 1, J3);
+
+  const J4 = await run(`(() => {
+    reqLog.length = 0;
+    let ok = 0; for (let i = 0; i < 12; i++) if (reqOk()) ok++;
+    const blocked = reqOk() === false;
+    reqLog.length = 0;
+    return { ok: ok, blocked: blocked };
+  })()`);
+  chk('J4 the global guard blocks a burst after 12 socket sends per 10 s', J4.ok === 12 && J4.blocked === true, J4);
 
   if (pageErrors.length) console.log('page console errors:', pageErrors.slice(0, 8));
 } catch (e) {
@@ -410,3 +511,4 @@ try {
 
 console.log(`RESULT ${fail === 0 ? 'PASS' : 'FAIL'} pass=${pass} fail=${fail}`);
 process.exit(fail === 0 ? 0 : 1);
+

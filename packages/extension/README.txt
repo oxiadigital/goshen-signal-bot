@@ -1,4 +1,4 @@
-GOSHEN SIGNAL BOT - Chrome extension (v1.13.8)
+GOSHEN SIGNAL BOT - Chrome extension (v1.13.9)
 
 INSTALL
 1. Unzip this folder.
@@ -13,7 +13,7 @@ HOW IT WORKS
 - It listens (read-only) to the price ticks the broker already sends to your browser, reads the candle history already loaded
   on the chart, builds 1/2/3/5/10-minute candles from them, and runs the same analysis as the Goshen web app and APK.
 - OTC pairs work any time, because the ticks come from the broker, not from a forex data provider.
-- Every signal is later judged against the broker's own prices, and the journal shows the open and close of each candle (tap a line).
+- Every signal is later judged against the broker's own result and prices (the broker's closed-deal frame settles a live order immediately; candles and up to 3 minutes of bounded history refreshes are the fallback), and the journal shows the open and close of each candle (tap a line).
 - The copy icon next to the trade badge copies the current signal as text: pair, payout and timeframe, side and quality,
   score and agreement, then the entry and gale (G1/G2) times.
 - Choosing an OTC pair in the panel clicks the broker's own asset picker, so the chart moves to that pair as well.
