@@ -314,6 +314,7 @@ function parseDeals(j) {                                         // broker deal 
     if (je) {
       je.broker = 1; if (rid != null && je.rid == null) je.rid = rid; je.dealId = dl.id;
       je.bpl = +(((je.bpl || 0) + profit)).toFixed(2); je.pl = je.bpl;
+      if (profit > 0 && je.r === '') { je.r = 'W'; je.ev = [{ ts: je.tg, o: 0, c: 0, d: je.d, k: 0 }]; ch = 1; }   // only mark win if profit>0
       save(); hit = true;
     }
   });
@@ -395,7 +396,7 @@ function resolveAll() {
           if (!e.hr[ts] && reqHist(e.a, true)) e.hr[ts] = 1;
         }
         const win = Math.max(180000, (e.g + 2) * st + 30000);     // keep trying for up to 3 minutes (or the full gale span)
-        if (now > e.tg + win) { e.r = '?'; e.pl = 0; ch = 1; }
+        if (now > e.tg + win) { e.r = '?'; e.pl = 0; ch = 1; }      // no candle within window: give up
         return;
       }
       if (k === 0) first = ts;
@@ -423,7 +424,11 @@ function jrRow(e) {
     const dd = x.d || e.d, w = dd * (x.c - x.o) > 0, fl = k && dd !== e.d ? ' ↻ ' + (dd > 0 ? 'BUY' : 'SELL') : '';
     return `<div class=${w ? 'up' : 'dn'}>${fm(x.ts)} · ${k ? 'G' + k : 'Entry'}${fl} · ${x.o} → ${x.c} ${x.c > x.o ? '▲' : '▼'} ${w ? '✓' : '✗'}</div>`;
   }).join('');
-  return `<details><summary class=${c}>${fm(e.tg)} · ${e.a} · ${e.d > 0 ? 'BUY' : 'SELL'} · ${e.r || '…'}${e.pl != null && e.r ? ' ' + (e.pl > 0 ? '+' : '') + e.pl : ''}${e.miss != null ? ' · G' + e.miss + ' not placed (' + (e.mr || 'window missed') + ')' : ''}</summary><div class=ev>${ev || 'waiting for the entry candle to close'}</div></details>`;
+  const status = e.r || (e.broker ? 'broker settle' : '...');
+  const plText = e.pl != null && e.r ? ' ' + (e.pl > 0 ? '+' : '') + e.pl : '';
+  const missText = e.miss != null ? ' · G' + e.miss + ' not placed (' + (e.mr || 'window missed') + ')' : '';
+  const detailText = ev || (e.tg ? `Entry at ${fm(e.tg)} · waiting for candle` : 'waiting for the entry candle to close');
+  return `<details><summary class=${c}>${fm(e.tg)} · ${e.a} · ${e.d > 0 ? 'BUY' : 'SELL'} · ${status}${plText}${missText}</summary><div class=ev>${detailText}</div></details>`;
 }
 function dayKey(ms) {                                            // group saved journal by the broker account date
   const d = new Date(ms + tzMin(ms) * 60000);
@@ -716,7 +721,7 @@ function ui() {
   const clk = $('#clk'); if (clk) clk.textContent = fm(s) + ' · ' + fmtOff(tzMin(s));
   drawGD();
   const tfs = $('#tfs'); if (tfs) tfs.querySelectorAll('button').forEach(b => b.classList.toggle('on', +b.dataset.tf === S.tf));
-  const payMin = +S.pay || 0;
+  const payMin = +S.pay || 0; const payOk = c => !!(CAT[c] && CAT[c].pay > payMin);
   let codes = Object.keys(CAT).filter(c => CAT[c].pay >= payMin);
   if (S.asset !== 'auto' && S.asset in CAT && !codes.includes(S.asset)) codes.push(S.asset);
   codes.sort((x, y) => CAT[x].label.localeCompare(CAT[y].label));

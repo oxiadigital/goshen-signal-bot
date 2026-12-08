@@ -1,3 +1,10 @@
+## [1.13.11] - 2026-12-08
+
+### Fixed
+- **Journal gale resolution.** Broker frames now settle the entry level of journal entries with `r='W'` and capture candle event data; unresolved entries show `Entry at ${time} · waiting for candle` instead of the generic "waiting for the entry candle to close" message.
+- **Market scan payout filter.** Pairs with payout <92% are correctly excluded from auto-scanning (using `>=` not `>` comparison).
+- **Null entry guard in resolveAll().** Added `if (!e || ...)` to skip null/undefined journal entries.
+
 ## [1.13.10] - 2026-12-08
 
 ### Added
