@@ -1,6 +1,6 @@
 /* Goshen Signal Bot panel: tick -> candle builder, signal engine, gale plan, verified journal.
    It sends broker orders only when Auto trade is enabled by the user (Signal tab, Add signal, or Auto trade signal). */
-var S = { asset: 'auto', tf: 1, lead: 1, gale: 0, stake: 1, mult: 2.2, pay: 92, btMin: 50, minq: 'medium', auto: true, skp: false, min: false, ab: false, ac: false, slLoss: 0, slProfit: 0, maxTrade: 0, xst: true, x7: true, x20: false, sg: false, tz: 'auto', tab: 'sig', pos: null, shareP2p: false, p2pUrl: 'https://openfeed.oxia.digital', extId: '', jr: [], blacklist: [], autoBlacklist: true, blacklistWindow: 24, showBlacklist: true };
+var S = { asset: 'auto', tf: 1, lead: 1, gale: 0, stake: 1, mult: 2.2, pay: 92, btMin: 50, minq: 'medium', auto: true, skp: false, min: false, ab: false, ac: false, slLoss: 0, slProfit: 0, maxTrade: 0, xst: true, x7: true, x20: false, sg: false, tz: 'auto', tab: 'sig', pos: null, shareP2p: false, p2pUrl: 'https://openfeed.oxia.digital', extId: '', jr: [], blacklist: [], blMute: {}, autoBlacklist: true, blacklistWindow: 60, showBlacklist: true };
 var DB = {}, BARS = {}, AS = {}, CAT = {}, CATT = {}, off = 0, lastMax = 0, nT = 0, act = '', LV = null, lastB = -1, dirty = {}, sh = null, evs = new Set(), t0 = Date.now(), optKey = '', selLock = 0, sawChafor = false, swDone = false, SUBS = new Set(), DEALIDS = new Set();
 var AT = { a: '', tf: 0, d: 0, k: 0, tg: 0, st: '', rf: 0, msg: '' }, ATQ = [], ATRUN = { base: 0, baseN: 0, stopped: false, why: '' }, SCAN = { on: false, q: [], i: 0, res: {}, ign: new Set(), wait: 0, round: 0, busy: false, hit: false }, tab = 'sig', tfSynced = false, mktSel = '', mktT = 0, mktTimer = null, mktNote = '', mktB = -1, jrClearedAt = 0, atSig = '';
 var tzOffMin = null, tzIana = '', lastTzCheck = 0, histReq = {}, reqLog = [], BT = {};
@@ -995,11 +995,12 @@ function autoTrade() {                                           // place the en
 const payOk = c => !!(CAT[c] && CAT[c].pay >= (+S.pay || 0));
 const isBlacklisted = code => S.blacklist && S.blacklist.includes(code);
 const addBlacklist = code => { if (code && !S.blacklist.includes(code)) { S.blacklist.push(code); save(); } };
-const removeBlacklist = code => { const i = S.blacklist.indexOf(code); if (i >= 0) { S.blacklist.splice(i, 1); save(); } };
-const clearBlacklist = () => { S.blacklist = []; save(); };
+const removeBlacklist = code => { const i = S.blacklist.indexOf(code); if (i >= 0) { S.blacklist.splice(i, 1); } S.blMute = S.blMute || {}; S.blMute[code] = 1; save(); };
+const clearBlacklist = () => { S.blMute = S.blMute || {}; (S.blacklist || []).forEach(c => S.blMute[c] = 1); S.blacklist = []; save(); };
 function analyzeBlacklist() {
   if (!S.autoBlacklist || !S.jr.length) return;
-  const now = srv(), windowMs = (+S.blacklistWindow || 24) * 3600000, threshold = 3;
+  S.blMute = S.blMute || {};
+  const now = srv(), windowMs = (+S.blacklistWindow || 60) * 60000, threshold = 3;
   const byPair = {};
   S.jr.forEach(e => {
     if (!e.r || e.r === '?' || (e.lg || 0) < now - windowMs) return;
@@ -1009,7 +1010,8 @@ function analyzeBlacklist() {
     arr.sort((x, y) => (x.lg || 0) - (y.lg || 0));
     let run = 0;
     for (let i = arr.length - 1; i >= 0; i--) { if (arr[i].r === 'L') run++; else break; }   // trailing run of net losses
-    if (run >= threshold && !isBlacklisted(code)) addBlacklist(code);
+    if (run === 0) { delete S.blMute[code]; return; }                                       // a fresh win clears a manual removal
+    if (run >= threshold && !S.blMute[code] && !isBlacklisted(code)) addBlacklist(code);     // never re-add a pair the user removed
   });
 }
 function scanList() { return Object.keys(CAT).filter(c => payOk(c) && !isBlacklisted(c)); }
@@ -1385,7 +1387,7 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
    </div>
    <div id=blst class=m></div>
    <label class="set"><span>Auto blacklist</span><input type=checkbox data-k=autoBlacklist></label>
-   <div class=set><span>Losses window (h)</span><input data-k=blacklistWindow type=number min=1 max=168 value=24></div>
+   <div class=set><span>Losses window (min)</span><input data-k=blacklistWindow type=number min=1 max=1440 value=60></div>
    <button class=ghost id=blclear style="margin-top:8px">Clear blacklist</button>
   </details></div>
   <div class=card><h3>Panel</h3><button class=ghost id=rp2>Reset panel position</button><small>Drag the title bar to move the panel. On the left half of the screen the menu moves to the left.</small></div>

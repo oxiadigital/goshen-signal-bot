@@ -1,15 +1,16 @@
 ## [1.13.12] - 2026-12-08
 
 ### Added
-- **Pair blacklist.** Settings → Advanced options has an **Enable blacklist** toggle; when on, a collapsible **Blacklist** card (same `<details>` style as Advanced options) appears after it. Add a pair from the dropdown (plus button), remove one with the trash button, or **Clear blacklist**. **Auto blacklist** adds a pair after 3 consecutive net losses within the **Losses window (h)** (default 24 h). Blacklisted pairs are skipped by the Signal scan, the Market scan list, auto-trade signals and resolution of new entries; existing journal entries still settle.
+- **Pair blacklist.** Settings → Advanced options has an **Enable blacklist** toggle; when on, a collapsible **Blacklist** card (same `<details>` style as Advanced options) appears after it. Add a pair from the dropdown (plus button), remove one with the trash button, or **Clear blacklist**. **Auto blacklist** adds a pair after 3 consecutive net losses within the **Losses window (min)** (default 60 min). Blacklisted pairs are skipped by the Signal scan, the Market scan list, auto-trade signals and resolution of new entries; existing journal entries still settle.
 - Missing `i-plus` / `i-trash` SVG icons.
 
 ### Fixed
 - **Side menu did not switch views.** The nav handler was bound to a global `onclick` instead of each button (`b.onclick`), so only the first/current view opened.
+- **Remove / Clear blacklist seemed to do nothing.** `analyzeBlacklist()` re-added a pair immediately because it still had ≥3 losses in its history. Manual removals and Clear now set `S.blMute[code]`, which suppresses auto re-add until the pair posts a win (trailing loss run resets to 0); a new losing streak after that can blacklist it again.
 
 ### Code changes
 ```diff
-+ S.blacklist = []; S.autoBlacklist = true; S.blacklistWindow = 24; S.showBlacklist = true;
++ S.blacklist = []; S.autoBlacklist = true; S.blacklistWindow = 60; S.showBlacklist = true;
 + const isBlacklisted = code => S.blacklist && S.blacklist.includes(code);
 + const addBlacklist = code => { if (code && !S.blacklist.includes(code)) { S.blacklist.push(code); save(); } };
 + const removeBlacklist = code => { const i = S.blacklist.indexOf(code); if (i >= 0) { S.blacklist.splice(i, 1); save(); } };

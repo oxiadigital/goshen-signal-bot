@@ -536,6 +536,74 @@ try {
   })()`);
   chk('K3 blacklisted pair excluded from scan; card hidden when disabled', K3.excluded && K3.hidden && K3.shown, K3);
 
+  /* K4: real DOM click events on the trash + clear buttons (not direct function calls). */
+  const K4 = await run(`(() => {
+    S.blacklist = []; S.showBlacklist = true; off = 0;
+    addBlacklist('EURUSD_otc'); addBlacklist('GBPUSD_otc'); drawBlacklist();
+    const rows = $('#blst').querySelectorAll('[data-a=blrem]');
+    const before = S.blacklist.length;
+    if (rows[0]) rows[0].dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    const afterRemove = S.blacklist.slice();
+    $('#blclear').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    const afterClear = S.blacklist.slice();
+    return { before, afterRemove, afterClear, rows: rows.length };
+  })()`);
+  chk('K4 trash click removes one pair and clear click empties the list', K4.before === 2 && K4.rows === 2 && K4.afterRemove.length === 1 && K4.afterClear.length === 0, K4);
+
+  /* K5: a manually removed pair is not re-added by auto analysis while it keeps the same losses; a win re-arms it. */
+  const K5 = await run(`(() => {
+    S.blacklist = []; S.blMute = {}; S.autoBlacklist = true; S.blacklistWindow = 24; off = 0;
+    const now = srv();
+    S.jr = [
+      { a: 'PAIRQ_otc', r: 'L', lg: now - 3000 },
+      { a: 'PAIRQ_otc', r: 'L', lg: now - 2000 },
+      { a: 'PAIRQ_otc', r: 'L', lg: now - 1000 },
+    ];
+    analyzeBlacklist();
+    const autoAdded = isBlacklisted('PAIRQ_otc');
+    removeBlacklist('PAIRQ_otc');
+    analyzeBlacklist(); analyzeBlacklist();
+    const staysRemoved = !isBlacklisted('PAIRQ_otc');
+    S.jr = [];
+    clearBlacklist(); analyzeBlacklist();
+    const clearStays = S.blacklist.length === 0;
+    // a win resets the streak, so the mute is lifted and a new losing streak can blacklist again
+    S.jr = [
+      { a: 'PAIRQ_otc', r: 'L', lg: now - 4000 },
+      { a: 'PAIRQ_otc', r: 'L', lg: now - 3000 },
+      { a: 'PAIRQ_otc', r: 'L', lg: now - 2000 },
+      { a: 'PAIRQ_otc', r: 'W', lg: now - 1000 },
+    ];
+    analyzeBlacklist();
+    const afterWin = isBlacklisted('PAIRQ_otc');
+    S.jr = []; S.blacklist = []; S.blMute = {};
+    return { autoAdded, staysRemoved, clearStays, afterWin };
+  })()`);
+  chk('K5 removed/cleared pair stays out until a win, then can be auto-added again', K5.autoAdded && K5.staysRemoved && K5.clearStays && !K5.afterWin, K5);
+
+  /* K6: the losses window only counts losses inside the configured minutes. */
+  const K6 = await run(`(() => {
+    S.blacklist = []; S.blMute = {}; S.autoBlacklist = true; S.blacklistWindow = 60; off = 0;
+    const now = srv(), h = 3600000;
+    S.jr = [
+      { a: 'OLD_otc', r: 'L', lg: now - 30 * h },
+      { a: 'OLD_otc', r: 'L', lg: now - 28 * h },
+      { a: 'OLD_otc', r: 'L', lg: now - 26 * h },
+    ];
+    analyzeBlacklist();
+    const outsideExcluded = !isBlacklisted('OLD_otc');
+    S.jr = [
+      { a: 'NEW_otc', r: 'L', lg: now - 3 * 60000 },
+      { a: 'NEW_otc', r: 'L', lg: now - 2 * 60000 },
+      { a: 'NEW_otc', r: 'L', lg: now - 1 * 60000 },
+    ];
+    analyzeBlacklist();
+    const insideIncluded = isBlacklisted('NEW_otc');
+    S.jr = []; S.blacklist = []; S.blMute = {};
+    return { outsideExcluded, insideIncluded };
+  })()`);
+  chk('K6 losses window ignores stale losses and counts recent ones (minutes)', K6.outsideExcluded && K6.insideIncluded, K6);
+
   if (pageErrors.length) console.log('page console errors:', pageErrors.slice(0, 8));
 } catch (e) {
   fail++;
