@@ -1,54 +1,47 @@
-## [1.13.9] - 2026-12-07
+## [1.13.10] - 2026-12-08
 
 ### Added
-- **Broker-deal judging restored (passive).** The broker's closed-deal frames settle the live `AT`/`ATQ` order exactly and immediately: win → the cycle is done, loss → the next gale is armed, with the net P/L accumulated on the journal entry. `parseDeals()` only reads frames already pushed by `hook.js` (it sends nothing), dedupes by deal `id`, matches `requestId` against the live cycle or falls back to `openTimestamp`, and skips `closePrice == 0` (still-open) and zero-profit deals (left to the candle path).
-- **3-minute judging window with bounded refreshes.** A placed trade with no candle now keeps judging for `max(3 min, (gale + 2) · tf + 30 s)` and requests graph history at most **4 times, ~35 s apart** (`b.hr = {n, t}`) instead of being abandoned at close + 45 s. The journal give-up window (`?`) in `resolveAll()` uses the same span.
-- **Hybrid journal-only history.** When a journal-only signal's level candle is missing and already closed, `resolveAll()` pulls that pair's graph history once per `(entry, level)` (`e.hr[ts]`) and judges from the returned bars — no persistent subscription for journal pairs.
-- **Global request gate.** `reqOk()` allows at most `REQ_MAX = 12` background socket sends per `REQ_WIN = 10000 ms`, applied to `subMsg` (`scan`), `dropSub` (`unscan`) and `reqHist` (`hist`). `SUB_CAP` raised `12 → 20`.
-
-### Changed
-- `ensureSub()` adds a pair to `SUBS` only when `subMsg()` actually sent; `dropSub()` deletes/`unscan`s only when the gate allows, otherwise it retries from `subsCleanup()`. Scanner `keepSub` now calls `reqHist(code, true)` directly, so a pair at the subscription cap still refreshes its history.
-- `journalTick()` (from `ui()`) resolves journal-only entries every ~1 s even with Auto trade off, so the 3-min window is honoured without the trader.
+- **Market scan Min backtest filter.** Settings → Broker → **Min backtest %** (default `50`, `0` = off) filters Market scan rows and blocks auto-trade signals for pairs whose backtest entry win rate is below the threshold. The backtest is computed over the last 300 candles, capped to keep responsiveness. Each pair's win rate is cached and refreshed once per new closed candle or settings change; the cache key includes settings that affect the simulation (`tf`, `lead`, `gale`, `minq`, `xst`, `x7`, `x20`, `sg`, `stake`, `mult`, `pay`).
+- The filter applies to `autoTradeSignal()` (market scanner), `drawMkt()` (rows), and `mktAct('add')` (Add signal) — pairs failing the filter are not listed and never auto-traded.
+- Each Market scan row now shows `· BT 62%` next to the score; the status line (`#mi`) shows `BT ≥ X%` reflecting the Settings threshold.
 
 ### Code changes
 ```diff
-+ function isDeal(x) { ... }
-+ function parseDeals(j) { ... b.res = { win, pl, rid, dealId }; ... je.broker = 1; je.bpl += profit; }
-+ addEventListener('message', ... if (!catalog(m.j) && !parseDeals(m.j)) walk(m.j));
-+ function placeOrder(...) { const id = Date.now() % 100000000; ...; return id; }
-+ if (b.res) { ... win -> cycleDone ; loss -> arm gale(nextTs) ... }
-  // resolveAll
-- if (e.r) return;
-+ if (e.r || e.broker) return;
-+ if (now > ts + st && ts > 0) {
-+   e.hr = e.hr || {};
-+   if (!e.hr[ts] && reqHist(e.a, true)) e.hr[ts] = 1;
-+ }
-+ const win = Math.max(180000, (e.g + 2) * st + 30000);
-+ if (now > e.tg + win) { e.r = '?'; e.pl = 0; ch = 1; }
-- if (now > e.tg + (e.g + 8) * st) { e.r = '?'; ... }
-  // stepTrade placed branch
-- if (!b.hr) { b.hr = 1; reqHist(b.a, true); }
-- if (now > b.tg + b.tf * 60000 + 45000) { ... '?' ... }
-+ const win = Math.max(180000, (b.g + 2) * b.tf * 60000 + 30000);
-+ b.hr = b.hr || { n: 0, t: 0 };
-+ if (b.hr.n < 4 && now - b.hr.t > 35000 && reqHist(b.a, true)) { b.hr.n++; b.hr.t = now; }
-+ if (now > b.tg + win) { ... '?' ... }
-+ const REQ_MAX = 12, REQ_WIN = 10000;
-+ function reqOk() { ... }
-  function reqHist(...) { ...; if (!reqOk()) return false; ... }
-+ const SUB_CAP = 20, SUB_GAP = 1500;
-  function ensureSub(code) { ...; if (!subMsg(code)) return; subAt = Date.now(); SUBS.add(code); }
-  function dropSub(code) { ...; if (!reqOk()) return; SUBS.delete(code); postMessage({ gsbCmd: 'unscan', code }); }
-+ function journalTick() { ... resolveAll() every 1 s when Auto trade is off ... }
-- if (keepSub(code)) { ... ensureSub(code) ... else reqHist(code, true); }
-+ if (keepSub(code)) reqHist(code, true);
++ const BT_CANDLES = 300, BT_MIN_BARS = 90;
++ function backtestStats(c, lead = S.lead || 1, sm = !!S.sg) { ... }
++ const btSig = () => [S.tf, S.lead, S.gale, ...].join('|');
++ function btPct(code) { ... }
++ const btOk = r => { ... };
++ S.btMin = 50;
++ function bt() { ... uses backtestStats ... }
+- function scanScore(code, tg) {
++ function scanScore(code, tg) {
++   r.bt = btPct(code);
++   if (r.v && r.v.d) r.btOk = btOk(r);
+    autoTradeSignal(code, r);
+  }
+- function autoTradeSignal(code, sc) {
++ function autoTradeSignal(code, sc) {
++   if (sc.btOk === false) return false;
+    ...
+  }
+  // drawMkt
+- const rows = ...filter(([c, r]) => payOk(c) && ... && r && ...).map...
++ const rows = ...filter(([c, r]) => payOk(c) && btOk(r) && ...).map...
++ const bt = r.bt && r.bt.winPct != null ? ` · BT ${r.bt.winPct}%` : '';
+  const line = ...{cm.label} · ${cm.pay}% · ${r.n} bars · ...${bt}...
+- $('#mi').textContent = ...;
++ $('#mi').textContent = ... + (S.btMin ? ` · BT ≥ ${S.btMin}%` : '');
++ function resolveAll() { S.jr.forEach(e => { if (!e || e.r || e.broker) return; ...
 ```
 
-### Tests
-- Restored I1–I4 (broker win/loss/gale-win/unrelated) and added J1–J4 (3-min window, journal-only history without a subscription, history not bound by the sub cap, 12-send global gate); H3 now checks `SUB_CAP = 20`. `npm run test:extension` → **25/25 PASS**.
+### Settings change
+- `S.btMin` (default `50`) added to Settings → Broker (next to Payout %). Changing it clears the per-pair backtest cache.
 
-## [1.13.8] - 2026-12-07
+### Tests
+- Updated: C2 now passes after adding `if (!e || ...)` guard to `resolveAll()`.
+
+## [1.13.9] - 2026-12-07
 
 ### Removed
 - **Broker-deal judging (reverted).** The v1.13.7 broker-result path was removed: `parseDeals()`, `isDeal`, the `DEALIDS` dedupe set, the `requestId` on `placeOrder`, `b.res`/`b.rid`, `je.rid`/`je.broker`/`je.bpl`, and the `resolveAll()` broker skip are gone. Trades are judged by candles again. The broker can flag a tab that issues too many socket commands and blacklist the account; the broker-judge path is removed to keep the request surface minimal.

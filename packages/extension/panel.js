@@ -1,9 +1,9 @@
 /* Goshen Signal Bot panel: tick -> candle builder, signal engine, gale plan, verified journal.
    It sends broker orders only when Auto trade is enabled by the user (Signal tab, Add signal, or Auto trade signal). */
-var S = { asset: 'auto', tf: 1, lead: 1, gale: 0, stake: 1, mult: 2.2, pay: 92, minq: 'medium', auto: true, skp: false, min: false, ab: false, ac: false, slLoss: 0, slProfit: 0, maxTrade: 0, xst: true, x7: true, x20: false, sg: false, tz: 'auto', tab: 'sig', pos: null, shareP2p: false, p2pUrl: 'https://openfeed.oxia.digital', extId: '', jr: [] };
+var S = { asset: 'auto', tf: 1, lead: 1, gale: 0, stake: 1, mult: 2.2, pay: 92, btMin: 50, minq: 'medium', auto: true, skp: false, min: false, ab: false, ac: false, slLoss: 0, slProfit: 0, maxTrade: 0, xst: true, x7: true, x20: false, sg: false, tz: 'auto', tab: 'sig', pos: null, shareP2p: false, p2pUrl: 'https://openfeed.oxia.digital', extId: '', jr: [] };
 var DB = {}, BARS = {}, AS = {}, CAT = {}, CATT = {}, off = 0, lastMax = 0, nT = 0, act = '', LV = null, lastB = -1, dirty = {}, sh = null, evs = new Set(), t0 = Date.now(), optKey = '', selLock = 0, sawChafor = false, swDone = false, SUBS = new Set(), DEALIDS = new Set();
 var AT = { a: '', tf: 0, d: 0, k: 0, tg: 0, st: '', rf: 0, msg: '' }, ATQ = [], ATRUN = { base: 0, baseN: 0, stopped: false, why: '' }, SCAN = { on: false, q: [], i: 0, res: {}, ign: new Set(), wait: 0, round: 0, busy: false, hit: false }, tab = 'sig', tfSynced = false, mktSel = '', mktT = 0, mktTimer = null, mktNote = '', mktB = -1, jrClearedAt = 0, atSig = '';
-var tzOffMin = null, tzIana = '', lastTzCheck = 0, histReq = {}, reqLog = [];
+var tzOffMin = null, tzIana = '', lastTzCheck = 0, histReq = {}, reqLog = [], BT = {};
 var DBV = {}, BV = {}, CC = {}, rescanT = 0, tzTries = 0;          // candle-cache versions, debounced rescan timer, timezone-probe counter
 /* ---- Open Feed (peer-assisted sharing) ---- */
 var P2POUT = [], p2pBusy = false, p2pOutAt = 0, p2pInAt = 0, p2pBarAt = 0, p2pBarIdx = 0, p2pPulling = false;
@@ -372,7 +372,7 @@ function galeDecision(cs, dir, firstTs, ts) {                    // smart gale: 
 function resolveAll() {
   let ch = 0; const memo = {}, now = srv();
   S.jr.forEach(e => {
-    if (e.r || e.broker) return;                                 // already settled, or the broker owns this trade's result
+    if (!e || e.r || e.broker) return;                                 // already settled, or the broker owns this trade's result
     const st = e.tf * 60000, key = e.a + '|' + e.tf;
     const cs = memo[key] || (memo[key] = closed(e.a, e.tf)), by = memo[key + 'm'] || (memo[key + 'm'] = Object.fromEntries(cs.map(x => [x.t, x])));
     const cap = e.pk == null ? null : +e.pk;                       // highest level auto trade actually placed (null = journal-only simulation)
@@ -505,32 +505,45 @@ function scan() {
   if (v.d && !LV.mk) { logSig(a, v, tg); if (S.auto) beep(); }
   draw();
 }
-function bt() {
-  const a = cur(), c = a ? closed(a, S.tf).slice(-800) : [], py = S.pay / 100;      // the last 800 candles keep the page responsive
-  if (c.length < 90) return 'Not enough candles yet (' + c.length + '/90). Keep the page open to collect more.';
-  const vc = [], vd = i => vc[i] || (vc[i] = verdict(analyze(c.slice(Math.max(0, i - 199), i + 1))));   // each candle is analysed once, shared by every line
-  const run = ([lead, sm]) => {
-    let n = 0, e0 = 0, wg = 0, L = 0, net = 0, sk = 0;
-    for (let i = 60; i < c.length - lead - 1; i++) {                 // count from the scan time: the scan runs after the signal candle closes
-      const v = vd(i); if (!v.d) continue;
-      let j = i + lead + 1, lost = 0, res = null, used = i, dir = v.d, j0 = 0;
-      for (let k = 0; k <= S.gale; k++) {
-        if (k > 0 && sm) { const dc = smartGale(c.slice(Math.max(0, j - 200), j), dir, c.slice(Math.max(0, j0 - 200), j0)); if (dc.act === 'skip') { res = 's'; break; } dir = dc.d; }
-        while (j < c.length && c[j].c === c[j].o) j++;
-        if (j >= c.length) { res = 'x'; break; }
-        used = j; if (k === 0) j0 = j; const s = S.stake * Math.pow(S.mult, k);
-        if (dir * (c[j].c - c[j].o) > 0) { res = k; net += s * py - lost; break; }
-        lost += s; j++;
-      }
-      if (res === 'x') break;
-      n++; if (res === 's') { sk++; net -= lost; } else if (res === null) { L++; net -= lost; } else if (res === 0) e0++; else wg++;
-      i = used;
+const BT_CANDLES = 300, BT_MIN_BARS = 90;                         // bounded backtest window so scoring every pair stays responsive
+function backtestStats(c, lead = S.lead || 1, sm = !!S.sg) {
+  if (!c || c.length < BT_MIN_BARS) return null;
+  const w = c.length > BT_CANDLES ? c.slice(-BT_CANDLES) : c, py = (+S.pay || 0) / 100;
+  const vc = [], vd = i => vc[i] || (vc[i] = verdict(analyze(w.slice(Math.max(0, i - 199), i + 1))));   // each candle is analysed once, shared by every line
+  let n = 0, e0 = 0, wg = 0, L = 0, net = 0, sk = 0;
+  for (let i = 60; i < w.length - lead - 1; i++) {                 // count from the scan time: the scan runs after the signal candle closes
+    const v = vd(i); if (!v.d) continue;
+    let j = i + lead + 1, lost = 0, res = null, used = i, dir = v.d, j0 = 0;
+    for (let k = 0; k <= S.gale; k++) {
+      if (k > 0 && sm) { const dc = smartGale(w.slice(Math.max(0, j - 200), j), dir, w.slice(Math.max(0, j0 - 200), j0)); if (dc.act === 'skip') { res = 's'; break; } dir = dc.d; }
+      while (j < w.length && w[j].c === w[j].o) j++;
+      if (j >= w.length) { res = 'x'; break; }
+      used = j; if (k === 0) j0 = j; const s = S.stake * Math.pow(S.mult, k);
+      if (dir * (w[j].c - w[j].o) > 0) { res = k; net += s * py - lost; break; }
+      lost += s; j++;
     }
-    const nm = ['', 'Next candle', '2nd next candle', '3rd next candle'][lead], tag = sm ? 'Smart gale ON' : 'Smart gale OFF';
-    return n ? `<b>${nm}</b> [${tag}]: ${n} signals · 1st ${e0} · gale ${wg} · S ${sk} · L ${L} · entry wins ${(e0 / n * 100).toFixed(1)}% · net ${sg(net)}` : `${nm} [${tag}]: no signals`;
-  };
+    if (res === 'x') break;
+    n++; if (res === 's') { sk++; net -= lost; } else if (res === null) { L++; net -= lost; } else if (res === 0) e0++; else wg++;
+    i = used;
+  }
+  return { n, e0, wg, sk, L, net: +net.toFixed(2), winPct: n ? +(e0 / n * 100).toFixed(1) : null };
+}
+const btSig = () => [S.tf, S.lead, S.gale, S.minq, S.xst ? 1 : 0, S.x7 ? 1 : 0, S.x20 ? 1 : 0, S.sg ? 1 : 0, S.stake, S.mult, S.pay].join('|');
+function btPct(code) {                                            // per-pair entry-win rate, cached until a new candle or a settings change
+  const c = closed(code, S.tf), last = c.length ? c[c.length - 1].t : 0, key = code + '|' + S.tf, sig = btSig(), prev = BT[key];
+  if (prev && prev.last === last && prev.sig === sig) return prev;
+  const r = backtestStats(c), out = BT[key] = { last, sig, winPct: r ? r.winPct : null, n: r ? r.n : 0, net: r ? r.net : 0 };
+  return out;
+}
+const btOk = r => { const m = +S.btMin || 0; return !m || !!(r && r.bt && r.bt.winPct != null && r.bt.winPct >= m); };
+function bt() {
+  const a = cur(), c = a ? closed(a, S.tf) : [];
+  if (c.length < BT_MIN_BARS) return 'Not enough candles yet (' + c.length + '/' + BT_MIN_BARS + '). Keep the page open to collect more.';
   const lines = [...new Set([1, S.lead])].map(l => [l, !!S.sg]).concat([[S.lead, !S.sg]]);   // + the opposite smart-gale setting, to compare
-  return lines.map(run).join('<br>') + `<br>Break-even entry win rate ${be()}% · ${c.length} candles`;
+  return lines.map(([lead, sm]) => {
+    const r = backtestStats(c, lead, sm), nm = ['', 'Next candle', '2nd next candle', '3rd next candle'][lead], tag = sm ? 'Smart gale ON' : 'Smart gale OFF';
+    return r && r.n ? `<b>${nm}</b> [${tag}]: ${r.n} signals · 1st ${r.e0} · gale ${r.wg} · S ${r.sk} · L ${r.L} · entry wins ${r.winPct.toFixed(1)}% · net ${sg(r.net)}` : `${nm} [${tag}]: no signals`;
+  }).join('<br>') + `<br>Break-even entry win rate ${be()}% · ${c.length} candles`;
 }
 
 /* ---------- panel ---------- */
@@ -1042,7 +1055,7 @@ function mktAct(kind, code) {                                    // inline row a
     drawMkt(); draw(); if (SCAN.on && !SCAN.busy) scanStep(); return;
   }
   const r = SCAN.res[code];
-  if (!payOk(code) || !r || !r.v || !r.v.d) return;
+  if (!payOk(code) || !btOk(r) || !r || !r.v || !r.v.d) return;
   const now = srv(), tg = r.tg || entryTg(now);
   if (now > tg + ENTRY_WIN) { mktNote = `${(CAT[code] || {}).label || code} signal expired`; mktSel = ''; drawMkt(); return; }
   resolveAll();
@@ -1069,6 +1082,7 @@ function mktAct(kind, code) {                                    // inline row a
 function autoTradeSignal(code, sc) {                                    // Auto trade signal: log every market signal like "Add signal", but without moving the chart
   if (!S.ac || !sc || !sc.v || !sc.v.d || SCAN.ign.has(code)) return false;
   if (!payOk(code)) return false;
+  if (sc.btOk === false) return false;                            // backtest filter: skip if below threshold
   const now = srv(), tg = sc.tg || entryTg(now);
   if (signalBlocked(code, S.tf, tg, now)) { sc.blk = 1; return false; }   // tell the list this signal was skipped, so it is not mistaken for an unplaced trade
   logSig(code, sc.v, tg);
@@ -1080,6 +1094,10 @@ function scanScore(code, tg) {
   if (SCAN.ign.has(code)) return;
   const r = SCAN.res[code] = scorePair(closed(code, S.tf));
   r.tg = tg;                                                      // the entry candle is fixed at the scan time, regardless of when the response lands
+  r.bt = btPct(code);                                             // per-pair backtest win rate (cached per candle)
+  if (r.v && r.v.d) {
+    r.btOk = btOk(r);                                             // precompute so autoTradeSignal can reference
+  }
   autoTradeSignal(code, r);
 }
 function scanStep() {
@@ -1116,7 +1134,7 @@ function scanStep() {
 }
 function drawMkt() {
   if (!sh) return;
-  const rows = Object.entries(SCAN.res).filter(([c, r]) => payOk(c) && !SCAN.ign.has(c) && r && typeof r.n === 'number' && (!r.v || typeof r.v.conf === 'number')).map(([c, r]) => Object.assign({ c }, r)).sort((a, b) => ((b.v && b.v.conf) || 0) - ((a.v && a.v.conf) || 0));
+  const rows = Object.entries(SCAN.res).filter(([c, r]) => payOk(c) && !SCAN.ign.has(c) && r && typeof r.n === 'number' && btOk(r) && (!r.v || typeof r.v.conf === 'number')).map(([c, r]) => Object.assign({ c }, r)).sort((a, b) => ((b.v && b.v.conf) || 0) - ((a.v && a.v.conf) || 0));
   const sig = rows.filter(r => r.v && r.v.d).length;
   const bd = $('#mbadge');
   if (bd) { bd.hidden = !sig || (!SCAN.on && !SCAN.hit); bd.textContent = sig > 99 ? '99+' : String(sig); }
@@ -1126,7 +1144,7 @@ function drawMkt() {
   if (msl) msl.textContent = scanning ? 'Scanning' : 'Scan market';
   if (msd) msd.hidden = !scanning;
   if (mx) mx.disabled = !scanning;
-  $('#mi').textContent = `${rows.length} scanned · ${SCAN.round} rounds · ${sig} signals · ${SCAN.busy ? 'fetching…' : SCAN.on ? 'scanning…' : SCAN.hit ? (sig ? 'stopped · signals' : 'waiting next candle') : 'idle'}` + (mktNote ? ' · ' + mktNote : '');
+  $('#mi').textContent = `${rows.length} scanned · ${SCAN.round} rounds · ${sig} signals · ${SCAN.busy ? 'fetching…' : SCAN.on ? 'scanning…' : SCAN.hit ? (sig ? 'stopped · signals' : 'waiting next candle') : 'idle'}` + (mktNote ? ' · ' + mktNote : '') + (S.btMin ? ` · BT ≥ ${S.btMin}%` : '');
   const now = srv();                                                // each signal has its own entry candle; Expired only after its window
   $('#ml').innerHTML = rows.slice(0, 40).map(r => {
     const cm = CAT[r.c] || { label: r.c, pay: 0 }, v = r.v, open = !!(r.c === mktSel && v && v.d);
@@ -1143,7 +1161,8 @@ function drawMkt() {
     const eLabel = v && v.d === -1 ? 'EMA 9 below 21 (agreement)' : '';
     const detailLabels = [sLabel, bLabel, obLabel, dzLabel, eLabel].filter(l => l).join(' · ');
     const mcp = v && v.d ? `<button class=mcopy data-a=cp data-c="${r.c}" title="Copy signal"><svg class=ic><use href="#i-copy"/></svg></button>` : '';
-    const line = `<div class=mktline><span>${cm.label} · ${cm.pay}% · ${r.n} bars · ${v ? (v.d ? (v.d > 0 ? 'BUY' : 'SELL') : 'no') + ' · ' + v.conf : '…'}${r.blk && v && v.d ? ' · skipped (gale running)' : ''}</span>${mcp}</div>`;
+    const bt = r.bt && r.bt.winPct != null ? ` · BT ${r.bt.winPct}%` : '';
+    const line = `<div class=mktline><span>${cm.label} · ${cm.pay}% · ${r.n} bars · ${v ? (v.d ? (v.d > 0 ? 'BUY' : 'SELL') : 'no') + ' · ' + v.conf : '…'}${r.blk && v && v.d ? ' · skipped (gale running)' : ''}${bt}</span>${mcp}</div>`;
     const detailLine = detailLabels ? `<div class=mktdetail>${detailLabels}</div>` : '';
     const act = open ? `<div class=mktact><div class=mktmeta><span class=mktsc>Score ${v.conf}</span><span class="mktcd${exp ? ' expired' : ''}">${cd}</span></div><div class=mktbtns><button class=go data-a=add data-c="${r.c}"${exp ? ' disabled' : ''}>Add signal</button><button class=solid data-a=ign data-c="${r.c}">Ignore</button></div></div>` : '';
     return `<div class="${cls}" data-c="${r.c}">${line}${detailLine}${act}</div>`;
@@ -1285,11 +1304,12 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
   <div class=m id=p2pw>Open Feed off: nothing leaves this device.</div>
   <div class=m>Opt-in, off by default. When on, the extension shares the broker ticks and candle history it already receives with the Goshen relay so other extensions and the mobile app can read the same broker's feed. Data is keyed per broker, checks for price conflicts and expires automatically. Turn it off to stop sharing immediately.</div>
  </details></div>
- <div class=card><h3>Broker</h3>
-  <div class=set><span>Payout %</span><input data-k=pay type=number min=50 max=99></div>
-  <div class=set><span>Min quality</span><select data-k=minq><option value=low>Low</option><option value=medium>Medium</option><option value=high>High</option></select></div>
-  <div class=set><span>Timezone</span><select data-k=tz><option value=auto>Auto</option>${[-720, -660, -600, -540, -480, -420, -360, -300, -240, -210, -180, -120, -60, 0, 60, 120, 180, 210, 240, 270, 300, 330, 345, 360, 390, 420, 480, 540, 570, 600, 660, 720, 780, 840].map(m => `<option value="${m}">${fmtOff(m)}</option>`).join('')}</select></div>
- </div>
+  <div class=card><h3>Broker</h3>
+   <div class=set><span>Payout %</span><input data-k=pay type=number min=50 max=99></div>
+   <div class=set><span>Min backtest %</span><input data-k=btMin type=number min=0 max=100 placeholder="50"></div>
+   <div class=set><span>Min quality</span><select data-k=minq><option value=low>Low</option><option value=medium>Medium</option><option value=high>High</option></select></div>
+   <div class=set><span>Timezone</span><select data-k=tz><option value=auto>Auto</option>${[-720, -660, -600, -540, -480, -420, -360, -300, -240, -210, -180, -120, -60, 0, 60, 120, 180, 210, 240, 270, 300, 330, 345, 360, 390, 420, 480, 540, 570, 600, 660, 720, 780, 840].map(m => `<option value="${m}">${fmtOff(m)}</option>`).join('')}</select></div>
+  </div>
  <div class=card><h3>Entry and gale</h3>
   <div class=set><span>Entry candle</span><select data-k=lead><option value=1>Next</option><option value=2>2nd next</option><option value=3>3rd next</option></select></div>
   <div class=m>Entry candle counts from the scan time: Next = the next candle opening, 2nd next = the second opening, 3rd next = the third opening. The order is sent about 1 s before that opening.</div>
@@ -1332,30 +1352,35 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
 </nav></div></div>`;
   $('#p').classList.toggle('min', !!S.min);
   $('#mn').onclick = () => { S.min = !S.min; $('#p').classList.toggle('min', S.min); save(); };
-  const num = ['lead', 'gale', 'stake', 'mult', 'pay', 'slLoss', 'slProfit', 'maxTrade'];
-  sh.querySelectorAll('[data-k]').forEach(el => {
-    const k = el.dataset.k, box = el.type === 'checkbox';
-    el[box ? 'checked' : 'value'] = S[k];
-    el.onchange = () => {
-      S[k] = box ? el.checked : num.includes(k) ? +el.value : el.value;
-      if (k === 'maxTrade') S.maxTrade = Math.max(0, Math.floor(+S.maxTrade || 0));
-      if (k === 'slLoss' || k === 'slProfit') S[k] = Math.max(0, +S[k] || 0);
-      save(); lastB = -1; draw();
-      if (k === 'xst' || k === 'x7' || k === 'x20' || k === 'sg') { SCAN.res = {}; drawMkt(); rescanSoon(30); }   // the score rules changed: rescore
-      if (k === 'tz') { updateTzOpt(); drawMkt(); }
-      if (k === 'ab') {
-        if (S.ab) atSessionStart(); else { ATQ = []; if (AT.st) cycleDone(); }
-        const lim = $('#atlim'); if (lim) lim.hidden = !S.ab;
-        draw();
-      }
-      if (k === 'shareP2p') { P2POUT = []; p2pBarIdx = 0; p2pNote = ''; if (S.shareP2p) p2pEnsureId(); p2pDraw(); }
-      if (k === 'p2pUrl') { p2pNote = ''; p2pDraw(); }
-      if (k === 'pay') {
-        if (mktSel && !payOk(mktSel)) mktSel = '';
-        Object.keys(SCAN.res).forEach(c => { if (!payOk(c)) delete SCAN.res[c]; });
-        SCAN.q = []; drawMkt();
-        if (SCAN.on && !SCAN.busy) scanStep();
-      }
+   const num = ['lead', 'gale', 'stake', 'mult', 'pay', 'btMin', 'slLoss', 'slProfit', 'maxTrade'];
+   sh.querySelectorAll('[data-k]').forEach(el => {
+     const k = el.dataset.k, box = el.type === 'checkbox';
+     el[box ? 'checked' : 'value'] = S[k];
+     el.onchange = () => {
+       S[k] = box ? el.checked : num.includes(k) ? +el.value : el.value;
+       if (k === 'maxTrade') S.maxTrade = Math.max(0, Math.floor(+S.maxTrade || 0));
+       if (k === 'slLoss' || k === 'slProfit') S[k] = Math.max(0, +S[k] || 0);
+       save(); lastB = -1; draw();
+       if (k === 'xst' || k === 'x7' || k === 'x20' || k === 'sg') { SCAN.res = {}; BT = {}; drawMkt(); rescanSoon(30); }   // the score rules changed: rescore
+       if (k === 'tz') { updateTzOpt(); drawMkt(); }
+       if (k === 'ab') {
+         if (S.ab) atSessionStart(); else { ATQ = []; if (AT.st) cycleDone(); }
+         const lim = $('#atlim'); if (lim) lim.hidden = !S.ab;
+         draw();
+       }
+       if (k === 'shareP2p') { P2POUT = []; p2pBarIdx = 0; p2pNote = ''; if (S.shareP2p) p2pEnsureId(); p2pDraw(); }
+       if (k === 'p2pUrl') { p2pNote = ''; p2pDraw(); }
+       if (k === 'pay' || k === 'btMin' || k === 'lead' || k === 'gale' || k === 'minq' || k === 'stake' || k === 'mult' || k === 'xst' || k === 'x7' || k === 'x20' || k === 'sg') {
+         if (k === 'pay') {
+           if (mktSel && !payOk(mktSel)) mktSel = '';
+           Object.keys(SCAN.res).forEach(c => { if (!payOk(c)) delete SCAN.res[c]; });
+           SCAN.q = []; drawMkt();
+           if (SCAN.on && !SCAN.busy) scanStep();
+         }
+         if (k === 'btMin' || k === 'lead' || k === 'gale' || k === 'minq' || k === 'stake' || k === 'mult' || k === 'xst' || k === 'x7' || k === 'x20' || k === 'sg') BT = {};
+         if (k === 'pay') return;
+         drawMkt();
+       }
     };
   });
   { const lim = $('#atlim'); if (lim) lim.hidden = !S.ab; }
