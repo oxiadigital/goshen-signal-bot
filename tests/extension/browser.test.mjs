@@ -499,6 +499,43 @@ try {
   })()`);
   chk('J4 the global guard blocks a burst after 12 socket sends per 10 s', J4.ok === 12 && J4.blocked === true, J4);
 
+  /* K1: the side menu switches views (regression: nav buttons lost their handler). */
+  const K1 = await run(`(() => {
+    const go = v => { const b = sh.querySelector('#nv button[data-v=' + v + ']'); if (!b || !b.onclick) return null; b.onclick(); return { scan: $('#v-scan').hidden === false, mkt: $('#v-mkt').hidden === false, jr: $('#v-jr').hidden === false, set: $('#v-set').hidden === false }; };
+    const s = go('sig'), m = go('mkt'), j = go('jr'), t = go('set');
+    return { ok: !!s && s.scan && !!m && m.mkt && !!j && j.jr && !!t && t.set, s, m, j, t, tab: S.tab };
+  })()`);
+  chk('K1 the side menu switches Signal/Market/Journal/Settings', K1.ok && K1.tab === 'set', K1);
+
+  /* K2: manual add/remove and auto analysis of consecutive losses. */
+  const K2 = await run(`(() => {
+    S.blacklist = []; S.showBlacklist = true; S.autoBlacklist = true; S.blacklistWindow = 24; off = 0;
+    addBlacklist('EURUSD_otc'); drawBlacklist();
+    const added = isBlacklisted('EURUSD_otc') && $('#blst').innerHTML.indexOf('EURUSD') >= 0;
+    removeBlacklist('EURUSD_otc'); drawBlacklist();
+    const removed = !isBlacklisted('EURUSD_otc');
+    const now = srv();
+    S.jr = [ { a: 'PAIRX_otc', r: 'L', lg: now - 1000 }, { a: 'PAIRX_otc', r: 'L', lg: now - 2000 }, { a: 'PAIRX_otc', r: 'L', lg: now - 3000 } ];
+    analyzeBlacklist();
+    const auto = isBlacklisted('PAIRX_otc');
+    S.jr = [];
+    return { added, removed, auto };
+  })()`);
+  chk('K2 blacklist add/remove and auto-add after 3 consecutive losses', K2.added && K2.removed && K2.auto, K2);
+
+  /* K3: a blacklisted pair is dropped from the market scan list, and the card hides when disabled. */
+  const K3 = await run(`(() => {
+    S.blacklist = ['EURUSD_otc'];
+    const excluded = scanList().indexOf('EURUSD_otc') < 0;
+    S.showBlacklist = false; drawBlacklist();
+    const hidden = $('#blcard').hidden === true;
+    S.showBlacklist = true; drawBlacklist();
+    const shown = $('#blcard').hidden === false;
+    S.blacklist = [];
+    return { excluded, hidden, shown };
+  })()`);
+  chk('K3 blacklisted pair excluded from scan; card hidden when disabled', K3.excluded && K3.hidden && K3.shown, K3);
+
   if (pageErrors.length) console.log('page console errors:', pageErrors.slice(0, 8));
 } catch (e) {
   fail++;

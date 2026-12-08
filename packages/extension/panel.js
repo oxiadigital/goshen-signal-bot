@@ -1,6 +1,6 @@
 /* Goshen Signal Bot panel: tick -> candle builder, signal engine, gale plan, verified journal.
    It sends broker orders only when Auto trade is enabled by the user (Signal tab, Add signal, or Auto trade signal). */
-var S = { asset: 'auto', tf: 1, lead: 1, gale: 0, stake: 1, mult: 2.2, pay: 92, btMin: 50, minq: 'medium', auto: true, skp: false, min: false, ab: false, ac: false, slLoss: 0, slProfit: 0, maxTrade: 0, xst: true, x7: true, x20: false, sg: false, tz: 'auto', tab: 'sig', pos: null, shareP2p: false, p2pUrl: 'https://openfeed.oxia.digital', extId: '', jr: [], blacklist: [], autoBlacklist: true, blacklistWindow: 24 };
+var S = { asset: 'auto', tf: 1, lead: 1, gale: 0, stake: 1, mult: 2.2, pay: 92, btMin: 50, minq: 'medium', auto: true, skp: false, min: false, ab: false, ac: false, slLoss: 0, slProfit: 0, maxTrade: 0, xst: true, x7: true, x20: false, sg: false, tz: 'auto', tab: 'sig', pos: null, shareP2p: false, p2pUrl: 'https://openfeed.oxia.digital', extId: '', jr: [], blacklist: [], autoBlacklist: true, blacklistWindow: 24, showBlacklist: true };
 var DB = {}, BARS = {}, AS = {}, CAT = {}, CATT = {}, off = 0, lastMax = 0, nT = 0, act = '', LV = null, lastB = -1, dirty = {}, sh = null, evs = new Set(), t0 = Date.now(), optKey = '', selLock = 0, sawChafor = false, swDone = false, SUBS = new Set(), DEALIDS = new Set();
 var AT = { a: '', tf: 0, d: 0, k: 0, tg: 0, st: '', rf: 0, msg: '' }, ATQ = [], ATRUN = { base: 0, baseN: 0, stopped: false, why: '' }, SCAN = { on: false, q: [], i: 0, res: {}, ign: new Set(), wait: 0, round: 0, busy: false, hit: false }, tab = 'sig', tfSynced = false, mktSel = '', mktT = 0, mktTimer = null, mktNote = '', mktB = -1, jrClearedAt = 0, atSig = '';
 var tzOffMin = null, tzIana = '', lastTzCheck = 0, histReq = {}, reqLog = [], BT = {};
@@ -373,7 +373,7 @@ function galeDecision(cs, dir, firstTs, ts) {                    // smart gale: 
 function resolveAll() {
   let ch = 0; const memo = {}, now = srv();
   S.jr.forEach(e => {
-    if (!e || e.r || e.broker || isBlacklisted(e.a)) return;                 // already settled, broker owns result, or pair is blacklisted
+    if (!e || e.r || e.broker) return;                                       // already settled, or broker owns the result
     const st = e.tf * 60000, key = e.a + '|' + e.tf;
     const cs = memo[key] || (memo[key] = closed(e.a, e.tf)), by = memo[key + 'm'] || (memo[key + 'm'] = Object.fromEntries(cs.map(x => [x.t, x])));
     const cap = e.pk == null ? null : +e.pk;                       // highest level auto trade actually placed (null = journal-only simulation)
@@ -406,7 +406,7 @@ function resolveAll() {
     }
     e.r = 'L'; e.pl = -+lost.toFixed(2); e.ev = ev; ch = 1;
   });
-  if (ch) save();
+  if (ch) { save(); analyzeBlacklist(); }
   return ch;
 }
 function journalTick() {                                         // judge journal-only signals even when Auto trade is off
@@ -498,6 +498,7 @@ function scan() {
   const a = cur(), st = S.tf * 60000, now = srv();
   lastB = Math.floor(now / st);
   if (!a) { LV = null; lastB = -1; return draw(); }
+  if (isBlacklisted(a)) { LV = { a, mk: 'This pair is blacklisted: signal skipped.' }; lastB = -1; return draw(); }
   if (!DB[a] && !BARS[a]) { LV = null; lastB = -1; reqHist(a); return draw(); }   // fetch chart history immediately instead of waiting
   resolveAll();
   const c = closed(a, S.tf);
@@ -601,12 +602,13 @@ function draw() {
 }
 function drawBlacklist() {
   if (!sh) return;
+  const card = $('#blcard'); if (card) card.hidden = !S.showBlacklist;
   const bl = S.blacklist || [], blst = $('#blst');
   if (blst) blst.innerHTML = bl.length ? bl.map(c => {
     const label = (CAT[c] || {}).label || c;
     return `<div class="r" style="justify-content:space-between;align-items:center"><span>${label}</span><button class=solid data-a=blrem data-c="${c}" title="Remove"><svg class=ic><use href="#i-trash"/></svg></button></div>`;
   }).join('') : '<div class=m>No blacklisted pairs.</div>';
-  const drop = $('#bldrop'); if (drop && S.blacklist && S.blacklist.length) {
+  const drop = $('#bldrop'); if (drop) {
     drop.innerHTML = '<option value="">Select pair to blacklist...</option>' + Object.keys(CAT).filter(c => !isBlacklisted(c)).sort().map(c => `<option value="${c}">${(CAT[c] || {}).label || c}</option>`).join('');
   }
 }
@@ -998,20 +1000,19 @@ const clearBlacklist = () => { S.blacklist = []; save(); };
 function analyzeBlacklist() {
   if (!S.autoBlacklist || !S.jr.length) return;
   const now = srv(), windowMs = (+S.blacklistWindow || 24) * 3600000, threshold = 3;
-  const pairLosses = {};
+  const byPair = {};
   S.jr.forEach(e => {
     if (!e.r || e.r === '?' || (e.lg || 0) < now - windowMs) return;
-    if (e.r === 'L' || e.r === 'G1' || e.r === 'G2') {
-      pairLosses[e.a] = (pairLosses[e.a] || 0) + 1;
-    }
+    (byPair[e.a] = byPair[e.a] || []).push(e);
   });
-  Object.entries(pairLosses).forEach(([code, losses]) => {
-    if (losses >= threshold && !isBlacklisted(code)) {
-      addBlacklist(code);
-    }
+  Object.entries(byPair).forEach(([code, arr]) => {
+    arr.sort((x, y) => (x.lg || 0) - (y.lg || 0));
+    let run = 0;
+    for (let i = arr.length - 1; i >= 0; i--) { if (arr[i].r === 'L') run++; else break; }   // trailing run of net losses
+    if (run >= threshold && !isBlacklisted(code)) addBlacklist(code);
   });
 }
-function scanList() { return Object.keys(CAT).filter(payOk); }
+function scanList() { return Object.keys(CAT).filter(c => payOk(c) && !isBlacklisted(c)); }
 function scanStart() {
   if (mktTimer) { clearInterval(mktTimer); mktTimer = null; }
   SCAN.q = scanList(); SCAN.i = 0; SCAN.res = {}; SCAN.ign = new Set(); SCAN.round = 0; SCAN.busy = false; SCAN.hit = false; mktSel = ''; mktNote = '';
@@ -1117,7 +1118,7 @@ function mktAct(kind, code) {                                    // inline row a
 }
 function autoTradeSignal(code, sc) {                                    // Auto trade signal: log every market signal like "Add signal", but without moving the chart
   if (!S.ac || !sc || !sc.v || !sc.v.d || SCAN.ign.has(code)) return false;
-  if (!payOk(code)) return false;
+  if (!payOk(code) || isBlacklisted(code)) return false;
   if (sc.btOk === false) return false;                            // backtest filter: skip if below threshold
   const now = srv(), tg = sc.tg || entryTg(now);
   if (signalBlocked(code, S.tf, tg, now)) { sc.blk = 1; return false; }   // tell the list this signal was skipped, so it is not mistaken for an unplaced trade
@@ -1127,7 +1128,7 @@ function autoTradeSignal(code, sc) {                                    // Auto 
 }
 const SCAN_BATCH = 8;                                             // fetch several pair histories at once so a round finishes inside one candle
 function scanScore(code, tg) {
-  if (SCAN.ign.has(code)) return;
+  if (SCAN.ign.has(code) || isBlacklisted(code)) return;
   const r = SCAN.res[code] = scorePair(closed(code, S.tf));
   r.tg = tg;                                                      // the entry candle is fixed at the scan time, regardless of when the response lands
   r.bt = btPct(code);                                             // per-pair backtest win rate (cached per candle)
@@ -1170,7 +1171,7 @@ function scanStep() {
 }
 function drawMkt() {
   if (!sh) return;
-  const rows = Object.entries(SCAN.res).filter(([c, r]) => payOk(c) && !SCAN.ign.has(c) && r && typeof r.n === 'number' && btOk(r) && (!r.v || typeof r.v.conf === 'number')).map(([c, r]) => Object.assign({ c }, r)).sort((a, b) => ((b.v && b.v.conf) || 0) - ((a.v && a.v.conf) || 0));
+  const rows = Object.entries(SCAN.res).filter(([c, r]) => payOk(c) && !isBlacklisted(c) && !SCAN.ign.has(c) && r && typeof r.n === 'number' && btOk(r) && (!r.v || typeof r.v.conf === 'number')).map(([c, r]) => Object.assign({ c }, r)).sort((a, b) => ((b.v && b.v.conf) || 0) - ((a.v && a.v.conf) || 0));
   const sig = rows.filter(r => r.v && r.v.d).length;
   const bd = $('#mbadge');
   if (bd) { bd.hidden = !sig || (!SCAN.on && !SCAN.hit); bd.textContent = sig > 99 ? '99+' : String(sig); }
@@ -1364,45 +1365,28 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
   </div>
    <div id=abw class=m></div>
   </div>
-  <div class=card><h3>Blacklist</h3>
-   <div class=m>Pairs with consecutive losses are automatically added to this list when Auto is on. Manually add/remove pairs below.</div>
-   <div class="r" style="margin-bottom:8px">
-    <select id=bldrop data-a=bl style="flex:1">
-     <option value="">Select pair to blacklist...</option>
-     ${Object.keys(CAT).sort().map(c => `<option value="${c}">${CAT[c].label || c}</option>`).join('')}
-    </select>
-    <button class=go id=bladd title="Add selected pair"><svg class=ic><use href="#i-plus"/></svg></button>
-   </div>
-   <div id=blst class=m></div>
-   <div class="r" style="margin-top:8px">
-    <label class="set"><span>Auto blacklist</span><input type=checkbox data-k=autoBlacklist></label>
-    <div class="set" style="margin-top:0"><span>Losses window (h)</span><input data-k=blacklistWindow type=number min=1 max=168 value=24></div>
-   </div>
-   <button class=ghost id=blclear style="margin-top:8px">Clear blacklist</button>
-  </div>
-  <div class=card><h3>Blacklist</h3>
-   <div class=m>Pairs with consecutive losses are automatically added to this list when Auto is on. Manually add/remove pairs below.</div>
-   <div class="r" style="margin-bottom:8px">
-    <select id=bldrop data-a=bl style="flex:1">
-     <option value="">Select pair to blacklist...</option>
-     ${Object.keys(CAT).sort().map(c => `<option value="${c}">${CAT[c].label || c}</option>`).join('')}
-    </select>
-    <button class=go id=bladd title="Add selected pair"><svg class=ic><use href="#i-plus"/></svg></button>
-   </div>
-   <div id=blst class=m></div>
-   <div class="r" style="margin-top:8px">
-    <label class="set"><span>Auto blacklist</span><input type=checkbox data-k=autoBlacklist></label>
-    <div class="set" style="margin-top:0"><span>Losses window (h)</span><input data-k=blacklistWindow type=number min=1 max=168 value=24></div>
-   </div>
-   <button class=ghost id=blclear style="margin-top:8px">Clear blacklist</button>
-  </div>
-    <div class=card><details id=adv><summary><b>Advanced options</b></summary>
+  <div class=card><details id=adv><summary><b>Advanced options</b></summary>
    <div class=m style="margin:8px 0">Optional score indicators and gale behaviour. They apply to the next scan, to Market scan and to the Backtest.</div>
    <label class="set"><span>Stochastic (14,3) in the score</span><input type=checkbox data-k=xst></label>
    <label class="set"><span>SMA 7 (M7) in the score</span><input type=checkbox data-k=x7></label>
    <label class="set"><span>SMA 20/50 (M20) trend in the score</span><input type=checkbox data-k=x20></label>
-   <label class="set"><span>Smart gale (re-check the trend before each gale)</span><input type=checkbox data-k=sg></label>
-   <div class=m style="margin-top:8px">Smart gale: after a lost entry the bot compares today's trend with the trend at your first entry. Trend still backs the trade: gale as planned. Trend turned against it: rollover (gale on the other side). Trend faded or price is running away: insurance (the gale is skipped, no doubled stake).</div>
+    <label class="set"><span>Smart gale (re-check the trend before each gale)</span><input type=checkbox data-k=sg></label>
+    <label class="set"><span>Enable blacklist</span><input type=checkbox data-k=showBlacklist></label>
+    <div class=m style="margin-top:8px">Smart gale: after a lost entry the bot compares today's trend with the trend at your first entry. Trend still backs the trade: gale as planned. Trend turned against it: rollover (gale on the other side). Trend faded or price is running away: insurance (the gale is skipped, no doubled stake).</div>
+   </details></div>
+  <div class=card id=blcard><details id=bl><summary><b>Blacklist</b></summary>
+   <div class=m style="margin:8px 0">Pairs with consecutive losses are added automatically when Auto blacklist is on. Add or remove pairs manually below.</div>
+   <div class="r" style="margin-bottom:8px">
+    <select id=bldrop data-a=bl style="flex:1;min-width:0">
+     <option value="">Select pair to blacklist...</option>
+     ${Object.keys(CAT).sort().map(c => `<option value="${c}">${CAT[c].label || c}</option>`).join('')}
+    </select>
+    <button class=go id=bladd title="Add selected pair" style="flex:0 0 auto;padding:6px 8px"><svg class=ic><use href="#i-plus"/></svg></button>
+   </div>
+   <div id=blst class=m></div>
+   <label class="set"><span>Auto blacklist</span><input type=checkbox data-k=autoBlacklist></label>
+   <div class=set><span>Losses window (h)</span><input data-k=blacklistWindow type=number min=1 max=168 value=24></div>
+   <button class=ghost id=blclear style="margin-top:8px">Clear blacklist</button>
   </details></div>
   <div class=card><h3>Panel</h3><button class=ghost id=rp2>Reset panel position</button><small>Drag the title bar to move the panel. On the left half of the screen the menu moves to the left.</small></div>
   <div class=card><h3>About</h3>
@@ -1422,7 +1406,7 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
 </nav></div></div>`;
   $('#p').classList.toggle('min', !!S.min);
   $('#mn').onclick = () => { S.min = !S.min; $('#p').classList.toggle('min', S.min); save(); };
-   const num = ['lead', 'gale', 'stake', 'mult', 'pay', 'btMin', 'slLoss', 'slProfit', 'maxTrade'];
+   const num = ['lead', 'gale', 'stake', 'mult', 'pay', 'btMin', 'slLoss', 'slProfit', 'maxTrade', 'blacklistWindow'];
    sh.querySelectorAll('[data-k]').forEach(el => {
      const k = el.dataset.k, box = el.type === 'checkbox';
      el[box ? 'checked' : 'value'] = S[k];
@@ -1473,9 +1457,10 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
   $('#bt').onclick = () => { $('#btr').textContent = 'Running…'; setTimeout(() => { $('#btr').innerHTML = bt(); }, 30); };
   $('#cl').onclick = () => { jrClearedAt = Date.now(); draw(); };   // clear the current screen only; saved journal stays
   $('#jbd').onchange = () => drawJBook();
-  $('#bladd').onclick = () => { const v = $('#bldrop').value; if (v) { addBlacklist(v); drawBlacklist(); $('#bldrop').value = ''; } };
-  $('#blclear').onclick = clearBlacklist;
-  sh.querySelectorAll('#nv button').forEach(b => onclick = () => setTab(b.dataset.v));
+  $('#bladd').onclick = () => { const v = $('#bldrop').value; if (v) { addBlacklist(v); drawBlacklist(); } };
+  $('#blclear').onclick = () => { clearBlacklist(); drawBlacklist(); };
+  $('#blst').onclick = ev => { const btn = ev.target.closest('[data-a=blrem]'); if (btn) { removeBlacklist(btn.dataset.c); drawBlacklist(); } };
+  sh.querySelectorAll('#nv button').forEach(b => b.onclick = () => setTab(b.dataset.v));
   $('#rp2').onclick = () => { placeDefault(); save(); };
   $('#dn').onclick = () => { try { window.open('mailto:dev@oxia.digital?subject=Support%20Goshen%20Signal%20Bot', '_blank', 'noopener'); } catch (e) { } };
   $('#ms').onclick = () => { if (SCAN.on || SCAN.hit) return; SCAN.on = true; scanStart(); };

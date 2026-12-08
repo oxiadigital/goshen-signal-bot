@@ -1,3 +1,31 @@
+## [1.13.12] - 2026-12-08
+
+### Added
+- **Pair blacklist.** Settings → Advanced options has an **Enable blacklist** toggle; when on, a collapsible **Blacklist** card (same `<details>` style as Advanced options) appears after it. Add a pair from the dropdown (plus button), remove one with the trash button, or **Clear blacklist**. **Auto blacklist** adds a pair after 3 consecutive net losses within the **Losses window (h)** (default 24 h). Blacklisted pairs are skipped by the Signal scan, the Market scan list, auto-trade signals and resolution of new entries; existing journal entries still settle.
+- Missing `i-plus` / `i-trash` SVG icons.
+
+### Fixed
+- **Side menu did not switch views.** The nav handler was bound to a global `onclick` instead of each button (`b.onclick`), so only the first/current view opened.
+
+### Code changes
+```diff
++ S.blacklist = []; S.autoBlacklist = true; S.blacklistWindow = 24; S.showBlacklist = true;
++ const isBlacklisted = code => S.blacklist && S.blacklist.includes(code);
++ const addBlacklist = code => { if (code && !S.blacklist.includes(code)) { S.blacklist.push(code); save(); } };
++ const removeBlacklist = code => { const i = S.blacklist.indexOf(code); if (i >= 0) { S.blacklist.splice(i, 1); save(); } };
++ const clearBlacklist = () => { S.blacklist = []; save(); };
++ function analyzeBlacklist() { /* trailing run of 'L' per pair >= 3 in window -> addBlacklist */ }
++ function drawBlacklist() { /* toggle #blcard on S.showBlacklist; render #blst + #bldrop */ }
+  // resolveAll
++ if (ch) { save(); analyzeBlacklist(); }
+  // scanList / scanScore / drawMkt / autoTradeSignal / scan
++ ... filter(c => payOk(c) && !isBlacklisted(c)) ...
+  // settings markup: Advanced options -> Blacklist card (<details id=bl>)
+  // handlers
++ sh.querySelectorAll('#nv button').forEach(b => b.onclick = () => setTab(b.dataset.v));
++ $('#blst').onclick = ev => { const btn = ev.target.closest('[data-a=blrem]'); if (btn) { removeBlacklist(btn.dataset.c); drawBlacklist(); } };
+```
+
 ## [1.13.11] - 2026-12-08
 
 ### Fixed
