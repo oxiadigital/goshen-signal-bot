@@ -1302,6 +1302,8 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
 <symbol id=i-set viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx=15 cy=7 r=2 /><circle cx=9 cy=17 r=2 /></symbol>
 <symbol id=i-copy viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4V4h11v1"/></symbol>
 <symbol id=i-back viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7M3 4v5h5M12 8v4l3 2"/></symbol>
+<symbol id=i-plus viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id=i-trash viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
 </defs></svg>
 <div id=p>
 <div id=h><div class=logo><svg class=ic><use href="#i-logo"/></svg></div><b>Goshen Signal Bot</b><span id=st class="b w">● …</span><button id=mn title="Minimize">–</button></div>
@@ -1361,6 +1363,22 @@ canvas{width:100%;height:170px;border-radius:12px;background:var(--chip);display
     <div class=set><span>Max trades</span><input data-k=maxTrade type=number step=1 min=0></div>
   </div>
    <div id=abw class=m></div>
+  </div>
+  <div class=card><h3>Blacklist</h3>
+   <div class=m>Pairs with consecutive losses are automatically added to this list when Auto is on. Manually add/remove pairs below.</div>
+   <div class="r" style="margin-bottom:8px">
+    <select id=bldrop data-a=bl style="flex:1">
+     <option value="">Select pair to blacklist...</option>
+     ${Object.keys(CAT).sort().map(c => `<option value="${c}">${CAT[c].label || c}</option>`).join('')}
+    </select>
+    <button class=go id=bladd title="Add selected pair"><svg class=ic><use href="#i-plus"/></svg></button>
+   </div>
+   <div id=blst class=m></div>
+   <div class="r" style="margin-top:8px">
+    <label class="set"><span>Auto blacklist</span><input type=checkbox data-k=autoBlacklist></label>
+    <div class="set" style="margin-top:0"><span>Losses window (h)</span><input data-k=blacklistWindow type=number min=1 max=168 value=24></div>
+   </div>
+   <button class=ghost id=blclear style="margin-top:8px">Clear blacklist</button>
   </div>
   <div class=card><h3>Blacklist</h3>
    <div class=m>Pairs with consecutive losses are automatically added to this list when Auto is on. Manually add/remove pairs below.</div>
